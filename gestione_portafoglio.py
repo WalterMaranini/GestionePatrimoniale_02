@@ -9,7 +9,23 @@ import calendar
 
 DB_NAME = "portafoglio.db"
 
-VALUTE = ["EUR", "USD", "GBP", "CHF", "JPY", "TRY", "BRL"]
+# Le 50 valute principali (ISO 4217): prima le più usate, poi per area
+VALUTE = [
+    # Principali
+    "EUR", "USD", "GBP", "CHF", "JPY",
+    # Emergenti più diffuse nelle obbligazioni
+    "TRY", "BRL", "ZAR", "MXN",
+    # Europa
+    "SEK", "NOK", "DKK", "ISK", "PLN", "CZK", "HUF", "RON", "BGN", "RSD",
+    "RUB", "UAH",
+    # Americhe e Oceania
+    "CAD", "AUD", "NZD", "ARS", "CLP", "COP", "PEN", "UYU",
+    # Asia
+    "CNY", "HKD", "SGD", "INR", "IDR", "MYR", "THB", "PHP", "KRW", "TWD",
+    "VND", "PKR",
+    # Medio Oriente e Africa
+    "ILS", "SAR", "AED", "QAR", "KWD", "EGP", "NGN", "KES", "MAD"
+]
 
 OPERAZIONI = ["Acquisto", "Cedola/Dividendo", "Vendita"]
 
@@ -24,9 +40,11 @@ TIPI_PREZZO = {
 # 12,5% per titoli di Stato italiani ed emittenti "white list".
 TASSAZIONE_DEFAULT = 26.0
 
-# Frequenza di pagamento delle cedole (numero di cedole all'anno)
+# Frequenza di pagamento delle cedole (numero di cedole all'anno);
+# 0 = zero coupon, senza cedole
 FREQUENZE_CEDOLA = {
     None: "—",
+    0: "Zero coupon",
     1: "Annuale",
     2: "Semestrale",
     4: "Trimestrale",
@@ -91,7 +109,7 @@ COLONNE_TITOLI = {
     ),
     "frequenza_cedola": st.column_config.SelectboxColumn(
         "Frequenza",
-        options=[k for k in FREQUENZE_CEDOLA if k]
+        options=[k for k in FREQUENZE_CEDOLA if k is not None]
     )
 }
 
@@ -314,7 +332,10 @@ def notifica(messaggio):
     """
     Memorizza un messaggio da mostrare dopo st.rerun():
     un st.success() seguito subito da st.rerun() non
-    verrebbe mai visualizzato.
+    verrebbe mai visualizzato. Il messaggio è un toast, che non
+    sposta la pagina: un riquadro in cima, sparendo al rerun
+    successivo, farebbe scorrere i pulsanti sotto il mouse e
+    perdere il clic.
     """
     st.session_state["_notifica"] = messaggio
 
@@ -338,7 +359,7 @@ def ottieni_titoli():
     # Date come datetime.date e valori mancanti come None,
     # così i widget dei form li ricevono direttamente.
     df["data_scadenza"] = [
-        datetime.strptime(d, "%Y-%m-%d").date() if d else None
+        datetime.strptime(d, "%Y-%m-%d").date() if pd.notna(d) else None
         for d in df["data_scadenza"]
     ]
     df["cedola_pct"] = df["cedola_pct"].astype(object).where(
@@ -522,6 +543,9 @@ def errore_dati_obbligazione(cedola_pct, frequenza_cedola):
     if frequenza_cedola not in FREQUENZE_CEDOLA:
         return "Frequenza della cedola non valida."
 
+    if frequenza_cedola == 0 and cedola_pct:
+        return "Uno zero coupon non ha cedola: lascia la cedola a 0."
+
     return None
 
 
@@ -561,6 +585,9 @@ def inserisci_titolo(
 
     if errore:
         return False, errore
+
+    if frequenza_cedola == 0:
+        cedola_pct = 0.0
 
     try:
         with get_connection() as conn:
@@ -683,6 +710,9 @@ def aggiorna_titolo(
 
     if errore:
         return False, errore
+
+    if frequenza_cedola == 0:
+        cedola_pct = 0.0
 
     try:
         with get_connection() as conn:
@@ -995,7 +1025,8 @@ def analizza_titolo(
     tassazione_pct,
     prezzo_attuale=None,
     cambio_attuale=None,
-    oggi=None
+    oggi=None,
+    rateo_attuale=0.0
 ):
     """
     Calcola risultati e indici di rendimento di un titolo a partire
@@ -1007,6 +1038,10 @@ def analizza_titolo(
     - "eur": importo + commissioni in EUR (risultato effettivo)
     - "imp": solo importo in EUR (per l'effetto cambio)
     - "val": importo in valuta del titolo (variazione di prezzo)
+
+    Per le obbligazioni rateo_attuale è il rateo maturato a oggi in
+    % del nominale: entra nel valore attuale (come il rateo pagato
+    entra negli acquisti) ed è tassato all'aliquota del titolo.
 
     Le imposte sul capital gain sono una stima: aliquota del titolo
     sulle plusvalenze, senza compensazione con minusvalenze.
@@ -1035,7 +1070,9 @@ def analizza_titolo(
         prima_data = prima_data or data
         ultima_data = data
 
-        ritenute += m.ritenuta_eur
+        # Sugli acquisti la ritenuta sul rateo pagato è un credito
+        # d'imposta (riduce l'uscita), altrove un'imposta pagata.
+        ritenute += segno_flusso(m.operazione) * m.ritenuta_eur
         valore_valuta = m.quantita * m.prezzo_valuta * moltiplicatore
         imposta = 0.0
 
@@ -1117,9 +1154,18 @@ def analizza_titolo(
             for k in guadagno:
                 guadagno[k] += valore[k] - carico[k]
 
-            valore_attuale = valore["eur"]
+            rateo_eur = (
+                quantita * rateo_attuale / 100 / cambio_attuale
+                if prezzo_percentuale
+                else 0.0
+            )
+            redditi_lordi += rateo_eur
+
+            valore_attuale = valore["eur"] + rateo_eur
             latente_eur = valore["eur"] - carico["eur"]
-            imposta_latente = max(latente_eur, 0.0) * aliquota
+            imposta_latente = (
+                max(latente_eur, 0.0) + rateo_eur
+            ) * aliquota
             imposte_cg += imposta_latente
 
             flussi_lordi.append((oggi, valore_attuale))
@@ -1215,13 +1261,20 @@ def calendario_cedole(scadenza, frequenza, oggi):
     return sorted(future), data_cedola
 
 
+def zero_coupon(titolo):
+    """Zero coupon: frequenza "Zero coupon" oppure cedola a 0."""
+    return titolo["frequenza_cedola"] == 0 or titolo["cedola_pct"] == 0
+
+
 def dati_obbligazione_completi(titolo):
-    """Obbligazione con scadenza e cedola (e frequenza, se non zero coupon)."""
+    """Obbligazione con scadenza e cedola e frequenza (o zero coupon)."""
     return bool(
         titolo["prezzo_percentuale"]
         and titolo["data_scadenza"] is not None
-        and titolo["cedola_pct"] is not None
-        and (titolo["cedola_pct"] <= 0 or titolo["frequenza_cedola"])
+        and (
+            zero_coupon(titolo)
+            or (titolo["cedola_pct"] is not None and titolo["frequenza_cedola"])
+        )
     )
 
 
@@ -1231,7 +1284,7 @@ def piano_cedole(titolo, oggi):
     importo di ciascuna cedola in % del nominale (zero coupon:
     nessuna cedola). Richiede dati_obbligazione_completi.
     """
-    if titolo["cedola_pct"] > 0:
+    if not zero_coupon(titolo):
         frequenza = titolo["frequenza_cedola"]
         date_cedole, ultima_cedola = calendario_cedole(
             titolo["data_scadenza"], frequenza, oggi
@@ -1239,6 +1292,28 @@ def piano_cedole(titolo, oggi):
         return date_cedole, ultima_cedola, titolo["cedola_pct"] / frequenza
 
     return [], None, 0.0
+
+
+def rateo_maturato(titolo, oggi):
+    """
+    Rateo maturato a oggi in % del nominale (zero se mancano i dati
+    in anagrafica, il titolo è scaduto o è uno zero coupon).
+    """
+    if (
+        not dati_obbligazione_completi(titolo)
+        or titolo["data_scadenza"] <= oggi
+    ):
+        return 0.0
+
+    date_cedole, ultima_cedola, cedola_periodo = piano_cedole(titolo, oggi)
+
+    if not date_cedole:
+        return 0.0
+
+    return cedola_periodo * (
+        (oggi - ultima_cedola).days
+        / (date_cedole[0] - ultima_cedola).days
+    )
 
 
 def flussi_futuri_obbligazione(titolo, analisi, cambio, oggi=None):
@@ -1326,15 +1401,8 @@ def analizza_obbligazione(
     if risultato["scaduta"]:
         return risultato
 
-    date_cedole, ultima_cedola, cedola_periodo = piano_cedole(titolo, oggi)
-
-    if date_cedole:
-        rateo = cedola_periodo * (
-            (oggi - ultima_cedola).days
-            / (date_cedole[0] - ultima_cedola).days
-        )
-    else:
-        rateo = 0.0
+    date_cedole, _, cedola_periodo = piano_cedole(titolo, oggi)
+    rateo = rateo_maturato(titolo, oggi)
 
     risultato["rateo"] = rateo
 
@@ -1426,6 +1494,226 @@ def quotazione_online(ticker):
 
     except Exception:
         return None
+
+
+# ------------------------------------------------------------
+# ANAGRAFICA ONLINE (OpenFIGI + Yahoo Finance)
+# ------------------------------------------------------------
+
+# Emittenti sovranazionali ("white list"): tassati al 12,5%
+# come i titoli di Stato
+SOVRANAZIONALI = (
+    "EUROPEAN BK RECON", "EUROPEAN INVESTMENT BANK", "EUROPEAN UNION",
+    "EUROPEAN STABILITY MECH", "EUROPEAN FINL STABILITY", "INTL BK RECON",
+    "INTL FINANCE CORP", "ASIAN DEVELOPMENT BANK", "INTER-AMERICAN DEVEL",
+    "AFRICAN DEVELOPMENT BANK", "COUNCIL OF EUROPE", "NORDIC INVESTMENT BANK"
+)
+
+# Ticker Bloomberg delle obbligazioni: "BTPS 5 09/01/40 ..."
+# (emittente, cedola annua %, scadenza MM/GG/AA)
+RE_TICKER_OBBLIGAZIONE = re.compile(
+    r"^\S+\s+(\d+(?:\.\d+)?)\s+(\d{2})/(\d{2})/(\d{2})\b"
+)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def figi_da_isin(isin):
+    """
+    Dati OpenFIGI di un ISIN: il primo risultato e le valute di
+    quotazione, tra quelle gestite (cercate a gruppi, fino al primo
+    gruppo che ne contiene almeno una).
+    """
+    import requests
+
+    def interroga(valute, generale=False):
+        richieste = [{"idType": "ID_ISIN", "idValue": isin}] * generale + [
+            {"idType": "ID_ISIN", "idValue": isin, "currency": v}
+            for v in valute
+        ]
+        risposta = requests.post(
+            "https://api.openfigi.com/v3/mapping", json=richieste, timeout=15
+        )
+        risposta.raise_for_status()
+        return risposta.json()
+
+    # Senza chiave API OpenFIGI accetta 10 richieste per chiamata:
+    # la prima chiamata comprende la ricerca senza valuta e le
+    # valute più comuni; le successive proseguono finché la valuta
+    # non viene trovata.
+    risultati = interroga(VALUTE[:9], generale=True)
+    dati = risultati[0].get("data")
+
+    if not dati:
+        return None
+
+    valute = [v for v, r in zip(VALUTE[:9], risultati[1:]) if r.get("data")]
+
+    for inizio in range(9, len(VALUTE), 10):
+
+        if valute:
+            break
+
+        gruppo = VALUTE[inizio:inizio + 10]
+        valute = [
+            v for v, r in zip(gruppo, interroga(gruppo)) if r.get("data")
+        ]
+
+    return {**dati[0], "valute": valute}
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def yahoo_da_isin(isin):
+    """Simbolo, nome e valuta di un ISIN su Yahoo Finance, o None."""
+    import yfinance as yf
+
+    risultati = yf.Search(isin, max_results=1).quotes
+
+    if not risultati:
+        return None
+
+    simbolo = risultati[0]["symbol"]
+    valuta = yf.Ticker(simbolo).fast_info.currency
+
+    return {
+        "ticker": simbolo,
+        "nome": risultati[0].get("longname") or risultati[0].get("shortname"),
+        "valuta": "GBP" if valuta in ("GBp", "GBX") else valuta
+    }
+
+
+def anagrafica_online(isin):
+    """
+    Dati di anagrafica di un ISIN ricavati dal web. Restituisce
+    (campi, avvisi): campi è un dict con le sole informazioni
+    trovate (nome, valuta, prezzo_percentuale, tassazione_pct,
+    ticker, data_scadenza, cedola_pct, frequenza_cedola).
+    """
+    campi = {}
+    avvisi = []
+
+    try:
+        figi = figi_da_isin(isin)
+    except Exception:
+        figi = None
+        avvisi.append("OpenFIGI non raggiungibile.")
+
+    try:
+        yahoo = yahoo_da_isin(isin)
+    except Exception:
+        yahoo = None
+
+    if figi is None and yahoo is None:
+        return campi, avvisi + ["Nessun dato trovato per questo ISIN."]
+
+    obbligazione = (
+        figi is not None and figi.get("marketSector") in ("Govt", "Corp")
+    )
+
+    if obbligazione:
+
+        emittente = figi["name"]
+        nome = emittente.title()
+        campi["prezzo_percentuale"] = True
+
+        sovranazionale = any(s in emittente for s in SOVRANAZIONALI)
+        campi["tassazione_pct"] = (
+            12.5 if figi["marketSector"] == "Govt" or sovranazionale
+            else TASSAZIONE_DEFAULT
+        )
+
+        dati_ticker = RE_TICKER_OBBLIGAZIONE.match(figi.get("ticker") or "")
+
+        if dati_ticker:
+            cedola, mese, giorno, anno = dati_ticker.groups()
+            campi["cedola_pct"] = float(cedola)
+
+            if float(cedola) == 0:
+                campi["frequenza_cedola"] = 0
+            campi["data_scadenza"] = date(2000 + int(anno), int(mese), int(giorno))
+            nome += f" {float(cedola):g}% {campi['data_scadenza']:%d/%m/%Y}"
+        else:
+            avvisi.append("Cedola e scadenza non ricavabili: inseriscile a mano.")
+
+        # Zero coupon già riconosciuti dalla cedola a 0; i BTP pagano
+        # la cedola semestralmente; per gli altri emittenti la
+        # frequenza non è disponibile
+        if "frequenza_cedola" not in campi:
+            if figi["ticker"].startswith("BTPS"):
+                campi["frequenza_cedola"] = 2
+            else:
+                avvisi.append("Frequenza della cedola non disponibile: verificala.")
+
+        campi["nome"] = nome
+
+    else:
+
+        campi["prezzo_percentuale"] = False
+        campi["tassazione_pct"] = TASSAZIONE_DEFAULT
+
+        if yahoo is not None:
+            campi["nome"] = yahoo["nome"]
+            campi["ticker"] = yahoo["ticker"]
+        else:
+            campi["nome"] = figi["name"].title()
+
+    # Valuta: quella di quotazione su Yahoo per azioni ed ETF,
+    # altrimenti quella di OpenFIGI se è una sola
+    valute_figi = figi["valute"] if figi is not None else []
+
+    if not obbligazione and yahoo is not None and yahoo["valuta"]:
+        valuta = yahoo["valuta"]
+    elif len(valute_figi) == 1:
+        valuta = valute_figi[0]
+    else:
+        valuta = None
+
+    if valuta in VALUTE:
+        campi["valuta"] = valuta
+    elif valuta:
+        avvisi.append(f"Valuta {valuta} non gestita.")
+    else:
+        avvisi.append("Valuta non determinabile: verificala.")
+
+    return campi, avvisi
+
+
+# Campi del modulo Nuovo Titolo: chiave di session_state
+# (dopo "nuovo_titolo_") -> dato di anagrafica_online
+CAMPI_NUOVO_TITOLO = {
+    "isin": None,
+    "nome": "nome",
+    "valuta": "valuta",
+    "percentuale": "prezzo_percentuale",
+    "tassazione": "tassazione_pct",
+    "ticker": "ticker",
+    "scadenza": "data_scadenza",
+    "cedola_pct": "cedola_pct",
+    "frequenza": "frequenza_cedola"
+}
+
+
+def compila_anagrafica_da_isin():
+    """
+    Callback del campo ISIN del modulo Nuovo Titolo: cerca i dati
+    sul web e li scrive nei campi del modulo.
+    """
+    isin = st.session_state.get("nuovo_titolo_isin", "").strip().upper()
+
+    if not valida_isin(isin):
+        return
+
+    with st.spinner("Ricerca dei dati del titolo sul web..."):
+        campi, avvisi = anagrafica_online(isin)
+
+    # I campi non trovati tornano vuoti, per non lasciare i dati
+    # di un ISIN cercato in precedenza
+    for chiave, campo in CAMPI_NUOVO_TITOLO.items():
+        if campo in campi:
+            st.session_state[f"nuovo_titolo_{chiave}"] = campi[campo]
+        elif campo is not None:
+            st.session_state.pop(f"nuovo_titolo_{chiave}", None)
+
+    st.session_state["_esito_anagrafica"] = (bool(campi), avvisi)
 
 
 def cambio_online(valuta):
@@ -1643,7 +1931,8 @@ def campi_obbligazione(prefisso_key, titolo=None):
         format="%.3f",
         value=titolo["cedola_pct"] if titolo is not None else None,
         key=f"{prefisso_key}_cedola_pct",
-        help="Tasso cedolare annuo lordo sul nominale (0 per zero coupon)."
+        help="Tasso cedolare annuo lordo sul nominale (0 per gli zero "
+             "coupon, con frequenza \"Zero coupon\")."
     )
 
     frequenze = list(FREQUENZE_CEDOLA)
@@ -1827,6 +2116,9 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
     # ANTEPRIMA CALCOLO
     # ----------------------------------------------------
 
+    # Le metriche ci sono sempre (con "—" se l'anteprima non è
+    # calcolabile): se cambiassero altezza, il pulsante di
+    # salvataggio si sposterebbe mentre lo si clicca.
     try:
 
         importo_preview, totale_preview = calcola_valori_finanziari(
@@ -1840,34 +2132,23 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
             v["ritenuta"],
             prezzo_percentuale=percentuale
         )
-
-        c1, c2 = st.columns(2)
-
-        if solo_cedola:
-
-            with c1:
-                st.metric(
-                    "Importo netto incassato",
-                    f"{totale_preview:,.2f} €"
-                )
-
-        else:
-
-            with c1:
-                st.metric(
-                    "Importo operazione",
-                    f"{importo_preview:,.2f} €"
-                )
-
-            with c2:
-                st.metric(
-                    "Totale valore",
-                    f"{totale_preview:,.2f} €"
-                )
+        importo_preview = f"{importo_preview:,.2f} €"
+        totale_preview = f"{totale_preview:,.2f} €"
+        motivo = None
 
     except ValueError as e:
 
-        st.info(f"Anteprima non disponibile: {e}")
+        importo_preview = totale_preview = "—"
+        motivo = f"Anteprima non disponibile: {e}"
+
+    c1, c2 = st.columns(2)
+
+    if solo_cedola:
+        c1.metric("Importo netto incassato", totale_preview, help=motivo)
+
+    else:
+        c1.metric("Importo operazione", importo_preview, help=motivo)
+        c2.metric("Totale valore", totale_preview, help=motivo)
 
     return v
 
@@ -1884,7 +2165,7 @@ st.caption(
 )
 
 if "_notifica" in st.session_state:
-    st.success(st.session_state.pop("_notifica"))
+    st.toast(st.session_state.pop("_notifica"), icon="✅")
 
 
 tab1, tab_rend, tab_flussi, tab2, tab3, tab4 = st.tabs([
@@ -2139,7 +2420,8 @@ with tab_rend:
                 titolo["prezzo_percentuale"],
                 titolo["tassazione_pct"],
                 prezzo,
-                cambio
+                cambio,
+                rateo_attuale=rateo_maturato(titolo, date.today())
             )
 
         # Prima passata senza prezzi: serve a sapere quali
@@ -2313,7 +2595,7 @@ with tab_rend:
                 "P/L latente": a["pl_latente"],
                 "Cedole e ratei lordi": a["redditi_lordi"],
                 "Ritenute": a["ritenute"],
-                "Imposte CG stimate": (
+                "Imposte stimate": (
                     None if a["imposte_cg"] is None else -a["imposte_cg"]
                 ),
                 "Risultato netto": a.get("risultato_netto")
@@ -2445,11 +2727,17 @@ with tab_rend:
 - **P/L realizzato / latente**: plusvalenza (o minusvalenza) sulla
   parte venduta / ancora in portafoglio, con il metodo del
   **costo medio ponderato**, commissioni incluse.
+- **Valore attuale**: per le obbligazioni comprende il rateo
+  maturato a oggi.
 - **Cedole e ratei lordi**: cedole/dividendi incassati + ratei
-  incassati alla vendita − ratei pagati all'acquisto.
-- **Imposte CG stimate**: aliquota del titolo ("Tassazione %")
-  applicata alle plusvalenze realizzate e latenti. È una stima:
-  non considera la compensazione con minusvalenze.
+  incassati alla vendita − ratei pagati all'acquisto + rateo
+  maturato sulle obbligazioni in portafoglio.
+- **Ritenute**: ritenute subite, al netto dei crediti d'imposta
+  sui ratei pagati all'acquisto.
+- **Imposte stimate**: aliquota del titolo ("Tassazione %")
+  applicata alle plusvalenze realizzate e latenti e al rateo
+  maturato. È una stima: non considera la compensazione con
+  minusvalenze.
 - **Risultato netto**: P/L + cedole e ratei − ritenute − imposte.
 - **Rend. lordo / netto %**: risultato / capitale investito, non
   annualizzato.
@@ -2476,7 +2764,7 @@ with tab_rend:
 
 with tab_flussi:
 
-    st.subheader("💶 Flussi di cassa per titolo")
+    st.subheader("💶 Flussi di cassa delle obbligazioni")
 
     df_mov_flussi = ottieni_movimenti_rendimenti()
 
@@ -2489,9 +2777,17 @@ with tab_flussi:
         oggi_flussi = date.today()
 
         df_titoli_flussi = ottieni_titoli()
+        # Solo obbligazioni con movimenti, dalla scadenza più vicina
+        # (senza scadenza in anagrafica in fondo)
         df_titoli_flussi = df_titoli_flussi[
             df_titoli_flussi["isin"].isin(df_mov_flussi["isin"])
+            & df_titoli_flussi["prezzo_percentuale"]
         ]
+        df_titoli_flussi = df_titoli_flussi.sort_values(
+            "data_scadenza",
+            key=lambda s: s.map(lambda d: d or date.max),
+            kind="stable"
+        )
 
         col_netto, col_aperti = st.columns(2)
 
@@ -2511,6 +2807,21 @@ with tab_flussi:
 
         colonna_importo = "Netto" if al_netto else "Lordo"
 
+        # Dati di sintesi dei titoli più piccoli delle metriche
+        # standard, per stare su una sola riga
+        st.html(
+            """
+            <style>
+            [class*="st-key-sintesi_flussi_"] [data-testid="stMetricValue"] {
+                font-size: 1.15rem;
+            }
+            [class*="st-key-sintesi_flussi_"] [data-testid="stMetricLabel"] p {
+                font-size: 0.8rem;
+            }
+            </style>
+            """
+        )
+
         st.caption(
             "Entrate sopra lo zero, uscite sotto, raggruppate per mese. "
             "I flussi avvenuti sono quelli registrati; i flussi previsti "
@@ -2518,8 +2829,13 @@ with tab_flussi:
             "della quantità in portafoglio, calcolati per le "
             "obbligazioni con scadenza e cedola in anagrafica. Al netto: "
             "ritenute registrate e, per i flussi previsti, imposte "
-            "stimate all'aliquota del titolo."
+            "stimate all'aliquota del titolo. Rendimento totale = saldo "
+            "/ uscite; rendimento annuo = XIRR dei flussi (a scadenza "
+            "per le obbligazioni in portafoglio)."
         )
+
+        if df_titoli_flussi.empty:
+            st.info("Nessuna obbligazione con movimenti registrati.")
 
         movimenti_per_titolo_flussi = {
             isin: gruppo
@@ -2574,16 +2890,10 @@ with tab_flussi:
                             f"{titolo['valuta']}/EUR)."
                         )
 
-            elif analisi["aperta"] and titolo["prezzo_percentuale"]:
+            elif analisi["aperta"]:
                 note.append(
                     "Flussi previsti non calcolati: titolo scaduto "
                     "oppure scadenza e cedola mancanti in anagrafica."
-                )
-
-            elif analisi["aperta"]:
-                note.append(
-                    "Titolo senza scadenza: dividendi e vendita futuri "
-                    "non sono prevedibili."
                 )
 
             df_flussi = flussi_cassa_titolo(
@@ -2594,23 +2904,80 @@ with tab_flussi:
             importi = df_flussi["Importo"]
             avvenuti = df_flussi["Stato"] == "Avvenuto"
 
-            st.divider()
-            st.markdown(f"#### {etichetta_titolo(titolo)}")
+            # I rendimenti hanno senso solo se i flussi sono completi:
+            # posizione chiusa, oppure obbligazione con i flussi
+            # previsti fino al rimborso
+            flussi_completi = not analisi["aperta"] or (~avvenuti).any()
+            uscite = -importi[importi < 0].sum()
 
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Uscite", f"{-importi[importi < 0].sum():,.2f} €")
-            c2.metric(
-                "Entrate avvenute",
-                f"{importi[avvenuti & (importi > 0)].sum():,.2f} €"
+            rend_totale = (
+                importi.sum() / uscite
+                if flussi_completi and uscite else None
             )
-            c3.metric(
-                "Entrate previste",
-                f"{importi[~avvenuti & (importi > 0)].sum():,.2f} €"
+            rend_annuo = (
+                xirr(list(zip(df_flussi["Data"], importi)))
+                if flussi_completi else None
             )
-            c4.metric(
-                "Saldo a scadenza" if (~avvenuti).any() else "Saldo",
-                f"{importi.sum():,.2f} €"
+
+            tipo_rend = colonna_importo.lower()
+
+            st.divider()
+            st.markdown(
+                f"### {titolo['nome_asset']}\n"
+                f":blue-badge[{titolo['isin']}] "
+                f":gray-badge[{titolo['valuta']}]"
             )
+
+            # Dati di sintesi su una riga, in formato ridotto (CSS
+            # in testa al tab)
+            with st.container(key=f"sintesi_flussi_{titolo['isin']}"):
+
+                c = st.columns(7)
+                c[0].metric("Uscite", f"{uscite:,.2f} €")
+                c[1].metric(
+                    "Entrate avvenute",
+                    f"{importi[avvenuti & (importi > 0)].sum():,.2f} €"
+                )
+                c[2].metric(
+                    "Entrate previste",
+                    f"{importi[~avvenuti & (importi > 0)].sum():,.2f} €"
+                )
+                c[3].metric(
+                    "Saldo a scadenza" if (~avvenuti).any() else "Saldo",
+                    f"{importi.sum():,.2f} €"
+                )
+                c[4].metric(
+                    f"Rend. totale {tipo_rend}",
+                    f"{rend_totale:.2%}" if rend_totale is not None else "—"
+                )
+                c[5].metric(
+                    f"Rend. annuo {tipo_rend} (XIRR)",
+                    f"{rend_annuo:.2%}" if rend_annuo is not None else "—"
+                )
+
+                if analisi["aperta"] and obbligazione_in_corso:
+                    scadenza = titolo["data_scadenza"]
+                    mesi_residui = (
+                        (scadenza.year - oggi_flussi.year) * 12
+                        + scadenza.month - oggi_flussi.month
+                        - (scadenza.day < oggi_flussi.day)
+                    )
+                    anni_res, mesi_res = divmod(mesi_residui, 12)
+                    c[6].metric(
+                        "Durata residua",
+                        f"{anni_res} a {mesi_res} m",
+                        help=(
+                            f"Scadenza il {scadenza:%d/%m/%Y} "
+                            f"({(scadenza - oggi_flussi).days / 365:.2f} anni)"
+                        )
+                    )
+
+            if not flussi_completi:
+                note.append(
+                    "Rendimenti non calcolati: mancano i flussi futuri "
+                    "della posizione aperta. Vedi il tab Rendimenti, "
+                    "che la valuta al prezzo attuale."
+                )
 
             st.altair_chart(
                 grafico_flussi(
@@ -2819,7 +3186,10 @@ with tab3:
                 if titolo["data_scadenza"]:
                     st.write(f"**Scadenza:** {titolo['data_scadenza']:%d/%m/%Y}")
 
-                if titolo["cedola_pct"] is not None:
+                if titolo["frequenza_cedola"] == 0:
+                    st.write("**Cedola:** zero coupon")
+
+                elif titolo["cedola_pct"] is not None:
                     st.write(
                         f"**Cedola:** {titolo['cedola_pct']:.3f} % "
                         f"{FREQUENZE_CEDOLA[titolo['frequenza_cedola']].lower()}"
@@ -3058,18 +3428,41 @@ with tab4:
         "prima di poter registrare movimenti su di esso."
     )
 
-    with st.form("form_nuovo_titolo", clear_on_submit=True):
+    # L'ISIN sta fuori dal form: alla sua modifica i dati
+    # dell'anagrafica vengono cercati sul web e precompilati
+    nuovo_isin_input = st.text_input(
+        "Codice ISIN",
+        placeholder="Es. XS2408944242",
+        max_chars=12,
+        key="nuovo_titolo_isin",
+        on_change=compila_anagrafica_da_isin,
+        help="Premi Invio: nome, valuta, tipo di prezzo, tassazione, "
+             "ticker e dati della cedola vengono cercati sul web "
+             "(OpenFIGI, Yahoo Finance) e restano modificabili."
+    )
+
+    esito_ricerca = st.session_state.pop("_esito_anagrafica", None)
+
+    if esito_ricerca:
+        trovati, avvisi = esito_ricerca
+
+        if trovati:
+            st.success(
+                "Dati trovati sul web e precompilati: verificali "
+                "prima di registrare il titolo."
+            )
+
+        for avviso in avvisi:
+            st.warning(avviso)
+
+    if "nuovo_titolo_tassazione" not in st.session_state:
+        st.session_state["nuovo_titolo_tassazione"] = TASSAZIONE_DEFAULT
+
+    with st.form("form_nuovo_titolo"):
 
         col1, col2 = st.columns(2)
 
         with col1:
-            nuovo_isin_input = st.text_input(
-                "Codice ISIN",
-                placeholder="Es. XS2408944242",
-                max_chars=12,
-                key="nuovo_titolo_isin"
-            )
-
             nuovo_nome_input = st.text_input(
                 "Nome Strumento / Descrizione",
                 placeholder="Es. EBRD 2028",
@@ -3098,7 +3491,6 @@ with tab4:
                 max_value=100.0,
                 step=0.5,
                 format="%.2f",
-                value=TASSAZIONE_DEFAULT,
                 key="nuovo_titolo_tassazione",
                 help="Aliquota su capital gain e cedole/dividendi "
                      "(es. 26 ordinaria, 12,5 titoli di Stato)."
@@ -3140,6 +3532,10 @@ with tab4:
 
         if successo:
             notifica(messaggio)
+
+            for chiave in CAMPI_NUOVO_TITOLO:
+                st.session_state.pop(f"nuovo_titolo_{chiave}", None)
+
             st.rerun()
         else:
             st.error(messaggio)
