@@ -110,7 +110,8 @@ COLONNE_TITOLI = {
     "frequenza_cedola": st.column_config.SelectboxColumn(
         "Frequenza",
         options=[k for k in FREQUENZE_CEDOLA if k is not None]
-    )
+    ),
+    "cedole_step": st.column_config.TextColumn("Cedola variabile")
 }
 
 
@@ -147,7 +148,8 @@ def inizializza_db():
                 ticker TEXT,
                 data_scadenza TEXT,
                 cedola_pct REAL,
-                frequenza_cedola INTEGER
+                frequenza_cedola INTEGER,
+                cedole_step TEXT
             )
         """.format(TASSAZIONE_DEFAULT=TASSAZIONE_DEFAULT))
 
@@ -164,7 +166,8 @@ def inizializza_db():
             "ticker": "TEXT",
             "data_scadenza": "TEXT",
             "cedola_pct": "REAL",
-            "frequenza_cedola": "INTEGER"
+            "frequenza_cedola": "INTEGER",
+            "cedole_step": "TEXT"
         }
 
         for colonna, definizione in colonne_aggiunte.items():
@@ -346,7 +349,7 @@ def ottieni_titoli():
             """
             SELECT isin, nome_asset, valuta, prezzo_percentuale,
                    tassazione_pct, ticker, data_scadenza, cedola_pct,
-                   frequenza_cedola
+                   frequenza_cedola, cedole_step
             FROM titoli
             ORDER BY nome_asset ASC
             """,
@@ -355,6 +358,7 @@ def ottieni_titoli():
 
     df["prezzo_percentuale"] = df["prezzo_percentuale"].astype(bool)
     df["ticker"] = df["ticker"].fillna("")
+    df["cedole_step"] = df["cedole_step"].fillna("")
 
     # Date come datetime.date e valori mancanti come None,
     # così i widget dei form li ricevono direttamente.
@@ -549,6 +553,101 @@ def errore_dati_obbligazione(cedola_pct, frequenza_cedola):
     return None
 
 
+def leggi_cedole_step(testo):
+    """
+    Piano di una cedola variabile (step-up/step-down) dal testo
+    "1-3: 3,75; 4: 4; 5: 4,75" (anni di vita del titolo: cedola
+    annua %). Restituisce la lista di (anno_da, anno_a, cedola_pct),
+    vuota se il testo è vuoto. Gli intervalli devono partire
+    dall'anno 1 ed essere consecutivi.
+    """
+    piano = []
+
+    for parte in re.split(r"[;\n]", testo or ""):
+        parte = parte.strip()
+
+        if not parte:
+            continue
+
+        trovato = re.fullmatch(
+            r"(\d+)\s*(?:-\s*(\d+))?\s*[:=]\s*(\d+(?:[.,]\d+)?)\s*%?",
+            parte
+        )
+
+        if not trovato:
+            raise ValueError(
+                f"Cedola variabile: \"{parte}\" non è nel formato "
+                "anni: cedola (es. 1-3: 3,75; 4: 4; 5: 4,75)."
+            )
+
+        anno_da = int(trovato.group(1))
+        anno_a = int(trovato.group(2) or anno_da)
+        cedola = float(trovato.group(3).replace(",", "."))
+        atteso = piano[-1][1] + 1 if piano else 1
+
+        if anno_da != atteso or anno_a < anno_da:
+            raise ValueError(
+                "Cedola variabile: gli anni devono partire da 1 ed "
+                f"essere consecutivi (atteso l'anno {atteso} in \"{parte}\")."
+            )
+
+        if not 0 <= cedola <= 100:
+            raise ValueError(
+                "Cedola variabile: ogni cedola deve essere compresa "
+                "tra 0 e 100%."
+            )
+
+        piano.append((anno_da, anno_a, cedola))
+
+    return piano
+
+
+def formatta_cedole_step(piano):
+    """Testo normalizzato del piano: "1-3: 3.75; 4: 4; 5: 4.75"."""
+    return "; ".join(
+        f"{da}-{a}: {cedola:g}" if a > da else f"{da}: {cedola:g}"
+        for da, a, cedola in piano
+    )
+
+
+def normalizza_dati_cedola(
+    data_scadenza,
+    cedola_pct,
+    frequenza_cedola,
+    cedole_step
+):
+    """
+    Valida i dati della cedola e restituisce (cedola_pct,
+    cedole_step) da salvare; solleva ValueError se non validi.
+    Con una cedola variabile la cedola annua salvata è quella del
+    primo anno.
+    """
+    errore = errore_dati_obbligazione(cedola_pct, frequenza_cedola)
+
+    if errore:
+        raise ValueError(errore)
+
+    piano = leggi_cedole_step(cedole_step)
+
+    if piano:
+
+        if frequenza_cedola == 0:
+            raise ValueError("Uno zero coupon non può avere una cedola variabile.")
+
+        if data_scadenza is None:
+            raise ValueError(
+                "La cedola variabile richiede la data di scadenza: gli "
+                "anni si contano a ritroso dalla scadenza."
+            )
+
+        return piano[0][2], formatta_cedole_step(piano)
+
+    if frequenza_cedola == 0:
+        cedola_pct = 0.0
+
+    return cedola_pct, None
+
+
 def data_iso(data):
     return data.isoformat() if data else None
 
@@ -562,7 +661,8 @@ def inserisci_titolo(
     ticker="",
     data_scadenza=None,
     cedola_pct=None,
-    frequenza_cedola=None
+    frequenza_cedola=None,
+    cedole_step=""
 ):
 
     isin = isin.strip().upper()
@@ -581,13 +681,12 @@ def inserisci_titolo(
     if not tassazione_valida(tassazione_pct):
         return False, "La tassazione deve essere compresa tra 0 e 100%."
 
-    errore = errore_dati_obbligazione(cedola_pct, frequenza_cedola)
-
-    if errore:
-        return False, errore
-
-    if frequenza_cedola == 0:
-        cedola_pct = 0.0
+    try:
+        cedola_pct, cedole_step = normalizza_dati_cedola(
+            data_scadenza, cedola_pct, frequenza_cedola, cedole_step
+        )
+    except ValueError as e:
+        return False, str(e)
 
     try:
         with get_connection() as conn:
@@ -602,9 +701,10 @@ def inserisci_titolo(
                     ticker,
                     data_scadenza,
                     cedola_pct,
-                    frequenza_cedola
+                    frequenza_cedola,
+                    cedole_step
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     isin,
@@ -615,7 +715,8 @@ def inserisci_titolo(
                     normalizza_ticker(ticker),
                     data_iso(data_scadenza),
                     cedola_pct,
-                    frequenza_cedola
+                    frequenza_cedola,
+                    cedole_step
                 )
             )
 
@@ -685,7 +786,8 @@ def aggiorna_titolo(
     ticker="",
     data_scadenza=None,
     cedola_pct=None,
-    frequenza_cedola=None
+    frequenza_cedola=None,
+    cedole_step=""
 ):
     """
     Modifica un titolo esistente. Se cambia il tipo di quotazione,
@@ -706,13 +808,12 @@ def aggiorna_titolo(
     if not tassazione_valida(tassazione_pct):
         return False, "La tassazione deve essere compresa tra 0 e 100%."
 
-    errore = errore_dati_obbligazione(cedola_pct, frequenza_cedola)
-
-    if errore:
-        return False, errore
-
-    if frequenza_cedola == 0:
-        cedola_pct = 0.0
+    try:
+        cedola_pct, cedole_step = normalizza_dati_cedola(
+            data_scadenza, cedola_pct, frequenza_cedola, cedole_step
+        )
+    except ValueError as e:
+        return False, str(e)
 
     try:
         with get_connection() as conn:
@@ -736,7 +837,7 @@ def aggiorna_titolo(
                 SET isin = ?, nome_asset = ?, valuta = ?,
                     prezzo_percentuale = ?, tassazione_pct = ?,
                     ticker = ?, data_scadenza = ?, cedola_pct = ?,
-                    frequenza_cedola = ?
+                    frequenza_cedola = ?, cedole_step = ?
                 WHERE isin = ?
                 """,
                 (
@@ -749,6 +850,7 @@ def aggiorna_titolo(
                     data_iso(data_scadenza),
                     cedola_pct,
                     frequenza_cedola,
+                    cedole_step,
                     isin_originale
                 )
             )
@@ -1262,8 +1364,35 @@ def calendario_cedole(scadenza, frequenza, oggi):
 
 
 def zero_coupon(titolo):
-    """Zero coupon: frequenza "Zero coupon" oppure cedola a 0."""
-    return titolo["frequenza_cedola"] == 0 or titolo["cedola_pct"] == 0
+    """Zero coupon: frequenza "Zero coupon" oppure cedola fissa a 0."""
+    return titolo["frequenza_cedola"] == 0 or (
+        titolo["cedola_pct"] == 0 and not titolo["cedole_step"]
+    )
+
+
+def tasso_cedola(titolo, data_cedola):
+    """
+    Cedola annua % della cedola pagata alla data indicata. Con una
+    cedola variabile è quella dell'anno di vita del titolo in cui
+    cade il pagamento: gli anni si contano dall'emissione, ricavata
+    a ritroso dalla scadenza (l'ultimo anno del piano termina alla
+    scadenza). La cedola pagata nell'anniversario chiude l'anno.
+    """
+    piano = leggi_cedole_step(titolo["cedole_step"])
+
+    if not piano:
+        return titolo["cedola_pct"]
+
+    durata = piano[-1][1]
+
+    for _, anno_a, cedola in piano:
+        fine_anno = aggiungi_mesi(
+            titolo["data_scadenza"], -12 * (durata - anno_a)
+        )
+        if data_cedola <= fine_anno:
+            return cedola
+
+    return piano[-1][2]
 
 
 def dati_obbligazione_completi(titolo):
@@ -1281,17 +1410,20 @@ def dati_obbligazione_completi(titolo):
 def piano_cedole(titolo, oggi):
     """
     Date delle cedole future, data dell'ultima cedola staccata e
-    importo di ciascuna cedola in % del nominale (zero coupon:
-    nessuna cedola). Richiede dati_obbligazione_completi.
+    importo di ciascuna cedola futura in % del nominale (lista
+    parallela alle date: con una cedola variabile gli importi
+    cambiano negli anni; zero coupon: nessuna cedola). Richiede
+    dati_obbligazione_completi.
     """
     if not zero_coupon(titolo):
         frequenza = titolo["frequenza_cedola"]
         date_cedole, ultima_cedola = calendario_cedole(
             titolo["data_scadenza"], frequenza, oggi
         )
-        return date_cedole, ultima_cedola, titolo["cedola_pct"] / frequenza
+        importi = [tasso_cedola(titolo, d) / frequenza for d in date_cedole]
+        return date_cedole, ultima_cedola, importi
 
-    return [], None, 0.0
+    return [], None, []
 
 
 def rateo_maturato(titolo, oggi):
@@ -1305,12 +1437,13 @@ def rateo_maturato(titolo, oggi):
     ):
         return 0.0
 
-    date_cedole, ultima_cedola, cedola_periodo = piano_cedole(titolo, oggi)
+    date_cedole, ultima_cedola, importi = piano_cedole(titolo, oggi)
 
     if not date_cedole:
         return 0.0
 
-    return cedola_periodo * (
+    # Matura la cedola in corso, cioè la prossima da staccare
+    return importi[0] * (
         (oggi - ultima_cedola).days
         / (date_cedole[0] - ultima_cedola).days
     )
@@ -1337,14 +1470,15 @@ def flussi_futuri_obbligazione(titolo, analisi, cambio, oggi=None):
         return []
 
     aliquota = float(titolo["tassazione_pct"]) / 100
-    date_cedole, _, cedola_periodo = piano_cedole(titolo, oggi)
+    date_cedole, _, importi = piano_cedole(titolo, oggi)
 
     nominale = analisi["quantita_aperta"]
-    cedola_eur = cedola_periodo * nominale / 100 / cambio
     rimborso_eur = nominale / cambio
     imposta_rimborso = (
         max(rimborso_eur - analisi["carico_residuo"], 0) * aliquota
     )
+
+    cedole_eur = [importo * nominale / 100 / cambio for importo in importi]
 
     return [
         {
@@ -1353,7 +1487,7 @@ def flussi_futuri_obbligazione(titolo, analisi, cambio, oggi=None):
             "lordo": cedola_eur,
             "netto": cedola_eur * (1 - aliquota)
         }
-        for d in date_cedole
+        for d, cedola_eur in zip(date_cedole, cedole_eur)
     ] + [{
         "data": titolo["data_scadenza"],
         "tipo": "Rimborso",
@@ -1395,16 +1529,22 @@ def analizza_obbligazione(
     risultato = {
         "scadenza": scadenza,
         "anni_residui": max((scadenza - oggi).days, 0) / 365.0,
-        "scaduta": scadenza <= oggi
+        "scaduta": scadenza <= oggi,
+        "cedola_corrente": titolo["cedola_pct"]
     }
 
     if risultato["scaduta"]:
         return risultato
 
-    date_cedole, _, cedola_periodo = piano_cedole(titolo, oggi)
+    date_cedole, _, importi = piano_cedole(titolo, oggi)
     rateo = rateo_maturato(titolo, oggi)
 
     risultato["rateo"] = rateo
+
+    # Cedola annua in corso (con una cedola variabile, quella della
+    # prossima cedola da staccare)
+    if date_cedole:
+        risultato["cedola_corrente"] = tasso_cedola(titolo, date_cedole[0])
 
     # 1) YTM di mercato, per 100 di nominale
     if prezzo_attuale:
@@ -1414,12 +1554,8 @@ def analizza_obbligazione(
             # le imposte: sulla prima cedola il compratore è tassato
             # solo sulla parte maturata dopo l'acquisto.
             cedole = [
-                (
-                    d,
-                    cedola_periodo
-                    - imposta * (cedola_periodo - (rateo if i == 0 else 0))
-                )
-                for i, d in enumerate(date_cedole)
+                (d, importo - imposta * (importo - (rateo if i == 0 else 0)))
+                for i, (d, importo) in enumerate(zip(date_cedole, importi))
             ]
             return (
                 [(oggi, -(prezzo_attuale + rateo))]
@@ -1688,7 +1824,8 @@ CAMPI_NUOVO_TITOLO = {
     "ticker": "ticker",
     "scadenza": "data_scadenza",
     "cedola_pct": "cedola_pct",
-    "frequenza": "frequenza_cedola"
+    "frequenza": "frequenza_cedola",
+    "cedole_step": "cedole_step"
 }
 
 
@@ -1909,8 +2046,9 @@ def grafico_flussi(df, oggi, tema="light"):
 def campi_obbligazione(prefisso_key, titolo=None):
     """
     Campi facoltativi per le obbligazioni (scadenza, cedola annua,
-    frequenza), usati per il rendimento a scadenza. Restituisce
-    (data_scadenza, cedola_pct, frequenza_cedola).
+    frequenza, cedola variabile), usati per il rendimento a scadenza.
+    Restituisce (data_scadenza, cedola_pct, frequenza_cedola,
+    cedole_step).
     """
     st.caption("Solo obbligazioni (per il rendimento a scadenza):")
 
@@ -1946,7 +2084,19 @@ def campi_obbligazione(prefisso_key, titolo=None):
         key=f"{prefisso_key}_frequenza"
     )
 
-    return data_scadenza, cedola_pct, frequenza_cedola
+    cedole_step = st.text_input(
+        "Cedola variabile (facoltativa)",
+        value=titolo["cedole_step"] if titolo is not None else "",
+        placeholder="Es. 1-3: 3,75; 4: 4; 5: 4,75",
+        key=f"{prefisso_key}_cedole_step",
+        help="Per titoli step-up/step-down: anni di vita del titolo e "
+             "cedola annua % di quegli anni, separati da \";\". Gli "
+             "anni si contano dall'emissione e l'ultimo termina alla "
+             "scadenza. Se compilata, la cedola annua viene presa dal "
+             "primo anno."
+    )
+
+    return data_scadenza, cedola_pct, frequenza_cedola, cedole_step
 
 
 # ============================================================
@@ -2667,7 +2817,7 @@ with tab_rend:
                 "Strumento": titolo["nome_asset"],
                 "Scadenza": o["scadenza"],
                 "Vita residua (anni)": o["anni_residui"],
-                "Cedola annua %": titolo["cedola_pct"],
+                "Cedola annua %": o["cedola_corrente"],
                 "Prezzo attuale": prezzo,
                 "Rateo maturato": o.get("rateo"),
                 "YTM lordo %": percentuale(o.get("ytm_lordo")),
@@ -2690,7 +2840,10 @@ with tab_rend:
                 column_config={
                     "Scadenza": st.column_config.DateColumn(format="DD/MM/YYYY"),
                     "Vita residua (anni)": st.column_config.NumberColumn(format="%.2f"),
-                    "Cedola annua %": st.column_config.NumberColumn(format="%.3f %%"),
+                    "Cedola annua %": st.column_config.NumberColumn(
+                        format="%.3f %%",
+                        help="Per le cedole variabili, quella in corso."
+                    ),
                     "Prezzo attuale": st.column_config.NumberColumn(format="%.4f"),
                     "Rateo maturato": st.column_config.NumberColumn(format="%.4f"),
                     "YTM lordo %": COLONNA_PCT,
@@ -3189,6 +3342,17 @@ with tab3:
                 if titolo["frequenza_cedola"] == 0:
                     st.write("**Cedola:** zero coupon")
 
+                elif titolo["cedole_step"]:
+                    st.write(
+                        "**Cedola variabile** "
+                        f"{FREQUENZE_CEDOLA[titolo['frequenza_cedola']].lower()}:"
+                    )
+                    st.markdown("\n".join(
+                        f"- anno {da}: {cedola:.3f} %" if da == a
+                        else f"- anni {da}-{a}: {cedola:.3f} %"
+                        for da, a, cedola in leggi_cedole_step(titolo["cedole_step"])
+                    ))
+
                 elif titolo["cedola_pct"] is not None:
                     st.write(
                         f"**Cedola:** {titolo['cedola_pct']:.3f} % "
@@ -3269,7 +3433,8 @@ with tab3:
                     (
                         modifica_scadenza,
                         modifica_cedola_pct,
-                        modifica_frequenza
+                        modifica_frequenza,
+                        modifica_cedole_step
                     ) = campi_obbligazione(f"modifica{suf_titolo}", titolo)
 
                     if len(df_movimenti_titolo) > 0:
@@ -3297,7 +3462,8 @@ with tab3:
                         modifica_ticker,
                         modifica_scadenza,
                         modifica_cedola_pct,
-                        modifica_frequenza
+                        modifica_frequenza,
+                        modifica_cedole_step
                     )
 
                     if successo:
@@ -3508,7 +3674,8 @@ with tab4:
             (
                 nuova_scadenza_input,
                 nuova_cedola_pct_input,
-                nuova_frequenza_input
+                nuova_frequenza_input,
+                nuove_cedole_step_input
             ) = campi_obbligazione("nuovo_titolo")
 
         submit_nuovo_titolo = st.form_submit_button(
@@ -3527,7 +3694,8 @@ with tab4:
             nuovo_ticker_input,
             nuova_scadenza_input,
             nuova_cedola_pct_input,
-            nuova_frequenza_input
+            nuova_frequenza_input,
+            nuove_cedole_step_input
         )
 
         if successo:
