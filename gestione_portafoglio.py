@@ -6,6 +6,7 @@ import pandas as pd
 import altair as alt
 import re
 import calendar
+import html
 
 DB_NAME = "portafoglio.db"
 
@@ -27,7 +28,15 @@ VALUTE = [
     "ILS", "SAR", "AED", "QAR", "KWD", "EGP", "NGN", "KES", "MAD"
 ]
 
-OPERAZIONI = ["Acquisto", "Cedola/Dividendo", "Vendita"]
+OPERAZIONI = ["Acquisto", "Cedola/Dividendo", "Vendita", "Rimborso a scadenza"]
+
+# Rimborso del nominale di un'obbligazione giunta a scadenza: nei
+# calcoli è una vendita (di norma al 100% del nominale), ma resta
+# distinto nel registro e vale solo per i titoli quotati in %.
+RIMBORSO = "Rimborso a scadenza"
+
+# Operazioni che riducono la quantità in portafoglio
+OPERAZIONI_USCITA = ("Vendita", RIMBORSO)
 
 # Tipo di quotazione del titolo: le obbligazioni sono quotate in
 # percentuale del valore nominale, azioni/ETF/fondi a prezzo unitario.
@@ -89,6 +98,10 @@ st.set_page_config(
     layout="wide"
 )
 
+COLONNA_EURO = st.column_config.NumberColumn(format="%.2f €")
+COLONNA_EURO_INTERI = st.column_config.NumberColumn(format="%.0f €")
+COLONNA_PCT = st.column_config.NumberColumn(format="%.2f %%")
+
 COLONNE_TITOLI = {
     "isin": st.column_config.TextColumn("ISIN"),
     "nome_asset": st.column_config.TextColumn("Strumento"),
@@ -98,7 +111,6 @@ COLONNE_TITOLI = {
         "Tassazione %",
         format="%.2f %%"
     ),
-    "ticker": st.column_config.TextColumn("Ticker"),
     "data_scadenza": st.column_config.DateColumn(
         "Scadenza",
         format="DD/MM/YYYY"
@@ -111,7 +123,17 @@ COLONNE_TITOLI = {
         "Frequenza",
         options=[k for k in FREQUENZE_CEDOLA if k is not None]
     ),
-    "cedole_step": st.column_config.TextColumn("Cedola variabile")
+    "cedole_step": st.column_config.TextColumn("Cedola variabile"),
+    "indicizzato": st.column_config.CheckboxColumn(
+        "BTP Italia",
+        help="Indicizzato all'inflazione italiana: i flussi previsti "
+             "usano l'ipotesi di inflazione della pagina Parametri."
+    ),
+    "rimborsata": st.column_config.CheckboxColumn(
+        "Rimborsata",
+        help="Obbligazione rimborsata a scadenza (impostato "
+             "automaticamente dal movimento \"Rimborso a scadenza\")."
+    )
 }
 
 
@@ -145,11 +167,12 @@ def inizializza_db():
                 valuta TEXT NOT NULL,
                 prezzo_percentuale INTEGER NOT NULL DEFAULT 0,
                 tassazione_pct REAL NOT NULL DEFAULT {TASSAZIONE_DEFAULT},
-                ticker TEXT,
                 data_scadenza TEXT,
                 cedola_pct REAL,
                 frequenza_cedola INTEGER,
-                cedole_step TEXT
+                cedole_step TEXT,
+                rimborsata INTEGER NOT NULL DEFAULT 0,
+                indicizzato INTEGER NOT NULL DEFAULT 0
             )
         """.format(TASSAZIONE_DEFAULT=TASSAZIONE_DEFAULT))
 
@@ -163,11 +186,12 @@ def inizializza_db():
         colonne_aggiunte = {
             "prezzo_percentuale": "INTEGER NOT NULL DEFAULT 0",
             "tassazione_pct": f"REAL NOT NULL DEFAULT {TASSAZIONE_DEFAULT}",
-            "ticker": "TEXT",
             "data_scadenza": "TEXT",
             "cedola_pct": "REAL",
             "frequenza_cedola": "INTEGER",
-            "cedole_step": "TEXT"
+            "cedole_step": "TEXT",
+            "rimborsata": "INTEGER NOT NULL DEFAULT 0",
+            "indicizzato": "INTEGER NOT NULL DEFAULT 0"
         }
 
         for colonna, definizione in colonne_aggiunte.items():
@@ -176,11 +200,89 @@ def inizializza_db():
                     f"ALTER TABLE titoli ADD COLUMN {colonna} {definizione}"
                 )
 
+        # Colonne non più usate: il ticker Yahoo Finance si ricava
+        # sempre dall'ISIN
+        for colonna in ("ticker",):
+            if colonna in colonne_titoli:
+                cursor.execute(f"ALTER TABLE titoli DROP COLUMN {colonna}")
+
         cursor.execute(
             SQL_CREA_TRANSAZIONI.format(nome="IF NOT EXISTS transazioni")
         )
 
+        # Impostazioni generali (es. ipotesi di inflazione)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS impostazioni (
+                chiave TEXT PRIMARY KEY,
+                valore TEXT NOT NULL
+            )
+        """)
+
     migra_fk_transazioni()
+
+    with get_connection() as conn:
+        aggiorna_flag_rimborsate(conn)
+
+
+def aggiorna_flag_rimborsate(conn):
+    """
+    Flag "rimborsata" in anagrafica: obbligazione con un rimborso a
+    scadenza registrato e nessun nominale rimasto in portafoglio.
+    Ricalcolato dopo ogni inserimento, modifica o eliminazione di
+    un movimento.
+    """
+    segnaposto = ", ".join("?" * len(OPERAZIONI_USCITA))
+    conn.execute(
+        f"""
+        UPDATE titoli
+        SET rimborsata = CASE
+            WHEN EXISTS (
+                SELECT 1 FROM transazioni x
+                WHERE x.isin = titoli.isin AND x.operazione = ?
+            )
+            AND COALESCE((
+                SELECT SUM(CASE
+                    WHEN x.operazione = 'Acquisto' THEN x.quantita
+                    WHEN x.operazione IN ({segnaposto}) THEN -x.quantita
+                    ELSE 0
+                END)
+                FROM transazioni x
+                WHERE x.isin = titoli.isin
+            ), 0) < 1e-6
+            THEN 1 ELSE 0
+        END
+        """,
+        (RIMBORSO, *OPERAZIONI_USCITA)
+    )
+
+
+# Ipotesi di inflazione annua (%) per i titoli indicizzati
+# all'inflazione italiana (BTP Italia), modificabile dalla barra
+# Parametri e salvata nella tabella impostazioni
+INFLAZIONE_DEFAULT = 2.0
+
+
+def leggi_impostazione(chiave, default):
+    with get_connection() as conn:
+        riga = conn.execute(
+            "SELECT valore FROM impostazioni WHERE chiave = ?", (chiave,)
+        ).fetchone()
+    return riga[0] if riga else default
+
+
+def salva_impostazione(chiave, valore):
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO impostazioni (chiave, valore) VALUES (?, ?)
+            ON CONFLICT (chiave) DO UPDATE SET valore = excluded.valore
+            """,
+            (chiave, str(valore))
+        )
+
+
+def inflazione_attesa_pct():
+    return float(leggi_impostazione("inflazione_attesa_pct", INFLAZIONE_DEFAULT))
 
 
 SQL_CREA_TRANSAZIONI = """
@@ -348,8 +450,8 @@ def ottieni_titoli():
         df = pd.read_sql_query(
             """
             SELECT isin, nome_asset, valuta, prezzo_percentuale,
-                   tassazione_pct, ticker, data_scadenza, cedola_pct,
-                   frequenza_cedola, cedole_step
+                   tassazione_pct, data_scadenza, cedola_pct,
+                   frequenza_cedola, cedole_step, indicizzato, rimborsata
             FROM titoli
             ORDER BY nome_asset ASC
             """,
@@ -357,7 +459,8 @@ def ottieni_titoli():
         )
 
     df["prezzo_percentuale"] = df["prezzo_percentuale"].astype(bool)
-    df["ticker"] = df["ticker"].fillna("")
+    df["rimborsata"] = df["rimborsata"].astype(bool)
+    df["indicizzato"] = df["indicizzato"].astype(bool)
     df["cedole_step"] = df["cedole_step"].fillna("")
 
     # Date come datetime.date e valori mancanti come None,
@@ -427,7 +530,7 @@ def calcola_valori_finanziari(
     ACQUISTO:
         importo + commissioni + rateo + ritenuta
 
-    VENDITA:
+    VENDITA E RIMBORSO A SCADENZA:
         importo - commissioni + rateo + ritenuta
 
     CEDOLA/DIVIDENDO:
@@ -532,11 +635,6 @@ def calcola_valori_finanziari(
 
 def tassazione_valida(tassazione_pct):
     return 0 <= float(tassazione_pct) <= 100
-
-
-def normalizza_ticker(ticker):
-    """Ticker Yahoo Finance facoltativo: stringa vuota -> None."""
-    return (ticker or "").strip().upper() or None
 
 
 def errore_dati_obbligazione(cedola_pct, frequenza_cedola):
@@ -648,6 +746,17 @@ def normalizza_dati_cedola(
     return cedola_pct, None
 
 
+def errore_indicizzazione(indicizzato, prezzo_percentuale, frequenza_cedola):
+    """Messaggio d'errore se il flag BTP Italia non è applicabile."""
+    if indicizzato and (not prezzo_percentuale or not frequenza_cedola):
+        return (
+            "L'indicizzazione all'inflazione vale solo per obbligazioni "
+            "con cedola periodica (quotate in % e con frequenza della "
+            "cedola)."
+        )
+    return None
+
+
 def data_iso(data):
     return data.isoformat() if data else None
 
@@ -658,11 +767,11 @@ def inserisci_titolo(
     valuta,
     prezzo_percentuale,
     tassazione_pct,
-    ticker="",
     data_scadenza=None,
     cedola_pct=None,
     frequenza_cedola=None,
-    cedole_step=""
+    cedole_step="",
+    indicizzato=False
 ):
 
     isin = isin.strip().upper()
@@ -688,6 +797,12 @@ def inserisci_titolo(
     except ValueError as e:
         return False, str(e)
 
+    errore = errore_indicizzazione(
+        indicizzato, prezzo_percentuale, frequenza_cedola
+    )
+    if errore:
+        return False, errore
+
     try:
         with get_connection() as conn:
             conn.execute(
@@ -698,11 +813,11 @@ def inserisci_titolo(
                     valuta,
                     prezzo_percentuale,
                     tassazione_pct,
-                    ticker,
                     data_scadenza,
                     cedola_pct,
                     frequenza_cedola,
-                    cedole_step
+                    cedole_step,
+                    indicizzato
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
@@ -712,11 +827,11 @@ def inserisci_titolo(
                     valuta,
                     int(prezzo_percentuale),
                     float(tassazione_pct),
-                    normalizza_ticker(ticker),
                     data_iso(data_scadenza),
                     cedola_pct,
                     frequenza_cedola,
-                    cedole_step
+                    cedole_step,
+                    int(bool(indicizzato))
                 )
             )
 
@@ -783,11 +898,11 @@ def aggiorna_titolo(
     valuta,
     prezzo_percentuale,
     tassazione_pct,
-    ticker="",
     data_scadenza=None,
     cedola_pct=None,
     frequenza_cedola=None,
-    cedole_step=""
+    cedole_step="",
+    indicizzato=False
 ):
     """
     Modifica un titolo esistente. Se cambia il tipo di quotazione,
@@ -815,6 +930,12 @@ def aggiorna_titolo(
     except ValueError as e:
         return False, str(e)
 
+    errore = errore_indicizzazione(
+        indicizzato, prezzo_percentuale, frequenza_cedola
+    )
+    if errore:
+        return False, errore
+
     try:
         with get_connection() as conn:
             attuale = conn.execute(
@@ -836,8 +957,9 @@ def aggiorna_titolo(
                 UPDATE titoli
                 SET isin = ?, nome_asset = ?, valuta = ?,
                     prezzo_percentuale = ?, tassazione_pct = ?,
-                    ticker = ?, data_scadenza = ?, cedola_pct = ?,
-                    frequenza_cedola = ?, cedole_step = ?
+                    data_scadenza = ?, cedola_pct = ?,
+                    frequenza_cedola = ?, cedole_step = ?,
+                    indicizzato = ?
                 WHERE isin = ?
                 """,
                 (
@@ -846,11 +968,11 @@ def aggiorna_titolo(
                     valuta,
                     int(prezzo_percentuale),
                     float(tassazione_pct),
-                    normalizza_ticker(ticker),
                     data_iso(data_scadenza),
                     cedola_pct,
                     frequenza_cedola,
                     cedole_step,
+                    int(bool(indicizzato)),
                     isin_originale
                 )
             )
@@ -975,6 +1097,12 @@ def prepara_transazione(
             "Il titolo selezionato non esiste nell'anagrafica."
         )
 
+    if operazione == RIMBORSO and not titolo[0]:
+        raise ValueError(
+            "Il rimborso a scadenza vale solo per le obbligazioni "
+            "(titoli quotati in percentuale del nominale)."
+        )
+
     importo_euro, totale_valore_eur = calcola_valori_finanziari(
         operazione,
         quantita,
@@ -1017,6 +1145,8 @@ def inserisci_transazione(isin, **dati):
             valori
         )
 
+        aggiorna_flag_rimborsate(conn)
+
 
 def aggiorna_transazione(id_tx, isin, **dati):
 
@@ -1036,6 +1166,8 @@ def aggiorna_transazione(id_tx, isin, **dati):
         if cursor.rowcount == 0:
             raise ValueError("Transazione non trovata.")
 
+        aggiorna_flag_rimborsate(conn)
+
 
 def elimina_transazione(id_tx):
 
@@ -1050,6 +1182,30 @@ def elimina_transazione(id_tx):
 
         if cursor.rowcount == 0:
             raise ValueError("Transazione non trovata.")
+
+        aggiorna_flag_rimborsate(conn)
+
+
+def quantita_in_portafoglio():
+    """Quantità (nominale per le obbligazioni) in portafoglio per ISIN."""
+    with get_connection() as conn:
+        righe = conn.execute(
+            f"""
+            SELECT isin, SUM(
+                CASE
+                    WHEN operazione = 'Acquisto' THEN quantita
+                    WHEN operazione IN ({", ".join("?" * len(OPERAZIONI_USCITA))})
+                        THEN -quantita
+                    ELSE 0
+                END
+            )
+            FROM transazioni
+            GROUP BY isin
+            """,
+            OPERAZIONI_USCITA
+        ).fetchall()
+
+    return {isin: max(q or 0.0, 0.0) for isin, q in righe}
 
 
 # ============================================================
@@ -1193,11 +1349,12 @@ def analizza_titolo(
             quantita += m.quantita
             redditi_lordi -= m.rateo_eur
 
-        elif m.operazione == "Vendita":
+        elif m.operazione in OPERAZIONI_USCITA:
 
             if m.quantita > quantita + 1e-9:
                 avvisi.append(
-                    f"La vendita del {data:%d/%m/%Y} supera la "
+                    f"{'Il rimborso' if m.operazione == RIMBORSO else 'La vendita'}"
+                    f" del {data:%d/%m/%Y} supera la "
                     "quantità in portafoglio."
                 )
 
@@ -1426,6 +1583,39 @@ def piano_cedole(titolo, oggi):
     return [], None, []
 
 
+def flussi_periodici(titolo, oggi, inflazione_pct=None):
+    """
+    Flussi periodici futuri in % del nominale: lista di (data, tipo,
+    importo). Per i titoli ordinari sono le cedole del piano. Per i
+    BTP Italia (indicizzati all'inflazione italiana), con l'ipotesi
+    di inflazione annua: a ogni cedola il capitale si rivaluta del
+    fattore semestrale (1 + inflazione)^(1/frequenza); la cedola si
+    calcola sul capitale rivalutato e la rivalutazione è pagata
+    insieme alla cedola (il coefficiente riparte da 1, il rimborso
+    resta a 100). Con inflazione negativa non c'è svalutazione
+    (floor). Richiede dati_obbligazione_completi.
+    """
+    date_cedole, _, importi = piano_cedole(titolo, oggi)
+
+    if not titolo.get("indicizzato", False) or not date_cedole:
+        return [(d, "Cedola", i) for d, i in zip(date_cedole, importi)]
+
+    if inflazione_pct is None:
+        inflazione_pct = inflazione_attesa_pct()
+
+    fattore = max(
+        (1 + inflazione_pct / 100) ** (1 / titolo["frequenza_cedola"]), 1.0
+    )
+
+    flussi = []
+    for d, importo in zip(date_cedole, importi):
+        flussi.append((d, "Cedola", importo * fattore))
+        if fattore > 1:
+            flussi.append((d, "Rivalutazione", 100 * (fattore - 1)))
+
+    return flussi
+
+
 def rateo_maturato(titolo, oggi):
     """
     Rateo maturato a oggi in % del nominale (zero se mancano i dati
@@ -1449,13 +1639,17 @@ def rateo_maturato(titolo, oggi):
     )
 
 
-def flussi_futuri_obbligazione(titolo, analisi, cambio, oggi=None):
+def flussi_futuri_obbligazione(
+    titolo, analisi, cambio, oggi=None, inflazione_pct=None
+):
     """
     Cedole future e rimborso a scadenza della quantità in portafoglio,
     in EUR al cambio indicato (ipotesi: cambio invariato fino a
     scadenza). Ogni flusso è un dict con data, tipo, importo lordo e
     netto (cedole tassate all'aliquota del titolo, imposta stimata
-    sulla plusvalenza al rimborso, senza compensazioni).
+    sulla plusvalenza al rimborso, senza compensazioni). Per i BTP
+    Italia anche la rivalutazione del capitale (vedi flussi_periodici),
+    tassata come le cedole.
     Lista vuota se la posizione è chiusa, il titolo è scaduto, mancano
     i dati in anagrafica o il cambio.
     """
@@ -1470,7 +1664,7 @@ def flussi_futuri_obbligazione(titolo, analisi, cambio, oggi=None):
         return []
 
     aliquota = float(titolo["tassazione_pct"]) / 100
-    date_cedole, _, importi = piano_cedole(titolo, oggi)
+    periodici = flussi_periodici(titolo, oggi, inflazione_pct)
 
     nominale = analisi["quantita_aperta"]
     rimborso_eur = nominale / cambio
@@ -1478,16 +1672,14 @@ def flussi_futuri_obbligazione(titolo, analisi, cambio, oggi=None):
         max(rimborso_eur - analisi["carico_residuo"], 0) * aliquota
     )
 
-    cedole_eur = [importo * nominale / 100 / cambio for importo in importi]
-
     return [
         {
             "data": d,
-            "tipo": "Cedola",
-            "lordo": cedola_eur,
-            "netto": cedola_eur * (1 - aliquota)
+            "tipo": tipo,
+            "lordo": importo * nominale / 100 / cambio,
+            "netto": importo * nominale / 100 / cambio * (1 - aliquota)
         }
-        for d, cedola_eur in zip(date_cedole, cedole_eur)
+        for d, tipo, importo in periodici
     ] + [{
         "data": titolo["data_scadenza"],
         "tipo": "Rimborso",
@@ -1517,6 +1709,10 @@ def analizza_obbligazione(
 
     Al netto: cedole tassate all'aliquota del titolo e imposta sulla
     plusvalenza al rimborso (stima, senza compensazioni).
+
+    Per i BTP Italia i flussi futuri includono la rivalutazione per
+    l'ipotesi di inflazione: i rendimenti sono nominali (inflazione
+    compresa).
     """
     oggi = oggi or date.today()
     scadenza = titolo["data_scadenza"]
@@ -1530,7 +1726,8 @@ def analizza_obbligazione(
         "scadenza": scadenza,
         "anni_residui": max((scadenza - oggi).days, 0) / 365.0,
         "scaduta": scadenza <= oggi,
-        "cedola_corrente": titolo["cedola_pct"]
+        "cedola_corrente": titolo["cedola_pct"],
+        "indicizzato": bool(titolo.get("indicizzato", False))
     }
 
     if risultato["scaduta"]:
@@ -1549,14 +1746,16 @@ def analizza_obbligazione(
     # 1) YTM di mercato, per 100 di nominale
     if prezzo_attuale:
 
+        periodici = flussi_periodici(titolo, oggi)
+
         def flussi_mercato(imposta):
             # Chi compra paga il rateo al venditore, che ne sostiene
             # le imposte: sulla prima cedola il compratore è tassato
             # solo sulla parte maturata dopo l'acquisto.
-            cedole = [
-                (d, importo - imposta * (importo - (rateo if i == 0 else 0)))
-                for i, (d, importo) in enumerate(zip(date_cedole, importi))
-            ]
+            cedole = []
+            for d, tipo, importo in periodici:
+                esente = rateo if tipo == "Cedola" and not cedole else 0
+                cedole.append((d, importo - imposta * (importo - esente)))
             return (
                 [(oggi, -(prezzo_attuale + rateo))]
                 + cedole
@@ -1722,7 +1921,7 @@ def anagrafica_online(isin):
     Dati di anagrafica di un ISIN ricavati dal web. Restituisce
     (campi, avvisi): campi è un dict con le sole informazioni
     trovate (nome, valuta, prezzo_percentuale, tassazione_pct,
-    ticker, data_scadenza, cedola_pct, frequenza_cedola).
+    data_scadenza, cedola_pct, frequenza_cedola).
     """
     campi = {}
     avvisi = []
@@ -1779,6 +1978,19 @@ def anagrafica_online(isin):
             else:
                 avvisi.append("Frequenza della cedola non disponibile: verificala.")
 
+        # Titoli legati all'inflazione italiana (FOI): ticker con
+        # suffisso "ICPI", es. "BTPS 1.6 06/28/30 ICPI"
+        campi["indicizzato"] = (figi.get("ticker") or "").endswith("ICPI")
+
+        if campi["indicizzato"]:
+            if figi["ticker"].startswith("BTPS"):
+                nome = nome.replace("Buoni Poliennali Del Tes", "BTP Italia")
+            avvisi.append(
+                "Titolo indicizzato all'inflazione italiana (BTP "
+                "Italia): i flussi previsti usano l'ipotesi di "
+                "inflazione della pagina Parametri."
+            )
+
         campi["nome"] = nome
 
     else:
@@ -1788,7 +2000,6 @@ def anagrafica_online(isin):
 
         if yahoo is not None:
             campi["nome"] = yahoo["nome"]
-            campi["ticker"] = yahoo["ticker"]
         else:
             campi["nome"] = figi["name"].title()
 
@@ -1805,6 +2016,16 @@ def anagrafica_online(isin):
 
     if valuta in VALUTE:
         campi["valuta"] = valuta
+
+        # Titoli non in euro: valuta in fondo al nome, così si
+        # riconoscono in grafici ed elenchi (se non c'è già)
+        if (
+            valuta != "EUR"
+            and campi.get("nome")
+            and not re.search(rf"{valuta}", campi["nome"])
+        ):
+            campi["nome"] += f" {valuta}"
+
     elif valuta:
         avvisi.append(f"Valuta {valuta} non gestita.")
     else:
@@ -1821,11 +2042,11 @@ CAMPI_NUOVO_TITOLO = {
     "valuta": "valuta",
     "percentuale": "prezzo_percentuale",
     "tassazione": "tassazione_pct",
-    "ticker": "ticker",
     "scadenza": "data_scadenza",
     "cedola_pct": "cedola_pct",
     "frequenza": "frequenza_cedola",
-    "cedole_step": "cedole_step"
+    "cedole_step": "cedole_step",
+    "indicizzato": "indicizzato"
 }
 
 
@@ -1853,6 +2074,78 @@ def compila_anagrafica_da_isin():
     st.session_state["_esito_anagrafica"] = (bool(campi), avvisi)
 
 
+def numero_italiano(testo):
+    """Numero in formato italiano ("1.234,56") come float."""
+    return float(testo.replace(".", "").replace(",", "."))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def quotazione_borsa_italiana(isin):
+    """
+    Prezzo di un'obbligazione quotata sul MOT di Borsa Italiana, letto
+    dalla scheda pubblica del titolo: dict con prezzo (in % del
+    nominale), valuta di negoziazione e data, oppure None se il titolo
+    non è quotato o la pagina non è leggibile. Usa il prezzo di
+    riferimento (di chiusura); in mancanza, il prezzo ufficiale.
+    NB: la pagina non è un'API: se Borsa Italiana ne cambia il
+    formato la lettura smette di funzionare e si ripiega su Yahoo.
+    """
+    import requests
+
+    try:
+        risposta = requests.get(
+            "https://www.borsaitaliana.it/borsa/obbligazioni/mot/btp/"
+            f"scheda/{isin}.html?lang=it",
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                "Accept-Language": "it-IT,it;q=0.9"
+            },
+            timeout=15
+        )
+        risposta.raise_for_status()
+    except Exception:
+        return None
+
+    # Testo della pagina senza tag e spazi multipli
+    testo = html.unescape(
+        re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", risposta.text))
+    )
+
+    numero = r"(\d{1,3}(?:\.\d{3})*,\d+|\d+,\d+|\d+)"
+    trovato = re.search(
+        rf"Prezzo di riferimento {numero} Data di riferimento (\d{{2}}/\d{{2}}/\d{{4}})",
+        testo
+    )
+    formato_data = "%d/%m/%Y"
+
+    if not trovato:
+        trovato = re.search(
+            rf"Prezzo ufficiale {numero} Data Pr Ufficiale (\d{{2}}/\d{{2}}/\d{{2}})",
+            testo
+        )
+        formato_data = "%d/%m/%y"
+
+    if not trovato:
+        return None
+
+    valuta = re.search(r"Valuta di Negoziazione/ ?Liquidazione ([A-Z]{3})", testo)
+
+    try:
+        prezzo = numero_italiano(trovato.group(1))
+        data_prezzo = datetime.strptime(trovato.group(2), formato_data).date()
+    except ValueError:
+        return None
+
+    if prezzo <= 0:
+        return None
+
+    return {
+        "prezzo": prezzo,
+        "valuta": valuta.group(1) if valuta else None,
+        "data": data_prezzo
+    }
+
+
 def cambio_online(valuta):
     """
     Cambio attuale in unità di valuta per 1 EUR (la stessa
@@ -1871,10 +2164,12 @@ def cambio_online(valuta):
 
 def valutazione_online(titolo):
     """
-    Prezzo e cambio attuali di un titolo da Yahoo Finance, con le
-    date di rilevazione e l'indicazione della fonte del prezzo.
+    Prezzo e cambio attuali di un titolo, con le date di rilevazione
+    e l'indicazione della fonte del prezzo. Obbligazioni: prima Borsa
+    Italiana (MOT), poi Yahoo Finance; azioni ed ETF: Yahoo Finance.
+    Il cambio viene sempre da Yahoo Finance.
     """
-    ticker = titolo["ticker"] or ticker_da_isin(titolo["isin"])
+    ticker = ticker_da_isin(titolo["isin"])
     cambio, data_cambio = cambio_online(titolo["valuta"])
 
     risultato = {
@@ -1884,6 +2179,17 @@ def valutazione_online(titolo):
         "cambio": cambio,
         "data_cambio": data_cambio
     }
+
+    if titolo["prezzo_percentuale"]:
+        borsa = quotazione_borsa_italiana(titolo["isin"])
+
+        if borsa is not None and borsa["valuta"] in (None, titolo["valuta"]):
+            return {
+                **risultato,
+                "prezzo": borsa["prezzo"],
+                "data_prezzo": borsa["data"],
+                "fonte": "Borsa Italiana (MOT)"
+            }
 
     if not ticker:
         return {**risultato, "fonte": "Non trovato online"}
@@ -1949,6 +2255,427 @@ def flussi_cassa_titolo(titolo, movimenti, analisi, cambio, oggi):
     return pd.DataFrame(
         righe, columns=["Data", "Tipo", "Stato", "Lordo", "Netto"]
     )
+
+
+def cambio_flussi_previsti(titolo, movimenti):
+    """
+    Cambio (valuta per 1 EUR) con cui convertire i flussi previsti di
+    un'obbligazione, e la nota che ne spiega l'origine: cambio online,
+    altrimenti l'ultimo registrato nei movimenti.
+    """
+    if titolo["valuta"] == "EUR":
+        return 1.0, None
+
+    cambio, data_cambio = cambio_online(titolo["valuta"])
+
+    if cambio:
+        return cambio, (
+            "Flussi previsti convertiti al cambio "
+            f"{cambio:,.4f} {titolo['valuta']}/EUR"
+            + (f" del {data_cambio:%d/%m/%Y}" if data_cambio else "")
+            + ", ipotizzato invariato fino a scadenza."
+        )
+
+    cambio = float(movimenti["cambio"].iloc[-1])
+    return cambio, (
+        "Cambio online non disponibile: flussi previsti convertiti "
+        f"all'ultimo cambio registrato ({cambio:,.4f} "
+        f"{titolo['valuta']}/EUR)."
+    )
+
+
+# Categorie delle entrate nel grafico aggregato, in ordine fisso
+# (colori: slot 1-4 della palette categoriale di riferimento)
+CATEGORIE_ENTRATE = {
+    "Cedola/Dividendo": "Cedole e dividendi",
+    "Cedola": "Cedole e dividendi",
+    "Vendita": "Vendite",
+    RIMBORSO: "Rimborsi",
+    "Rimborso": "Rimborsi",
+    "Rivalutazione": "Rivalutazione inflazione"
+}
+COLORI_CATEGORIE = {
+    "light": ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"],
+    "dark": ["#3987e5", "#d95926", "#199e70", "#c98500"]
+}
+
+
+def grafico_flussi_aggregati(df, oggi, per_anno, tema="light", formato_importi=",.2f"):
+    """
+    Barre impilate delle entrate per periodo (anno o mese), colorate
+    per categoria; la parte prevista è più chiara. df ha le colonne
+    Periodo (Timestamp a metà periodo), Categoria, Stato, Importo.
+    """
+    categorie = list(dict.fromkeys(CATEGORIE_ENTRATE.values()))
+    colori = COLORI_CATEGORIE.get(tema, COLORI_CATEGORIE["light"])
+    sfondo = COLORI_FLUSSI.get(tema, COLORI_FLUSSI["light"])["sfondo"]
+
+    df = df.assign(
+        Ordine=[
+            categorie.index(c) * 2 + (s == "Previsto")
+            for c, s in zip(df["Categoria"], df["Stato"])
+        ],
+        Etichetta=[
+            f"{p:%Y}" if per_anno else f"{p:%m/%Y}" for p in df["Periodo"]
+        ]
+    )
+
+    # Mezzo periodo di margine ai lati; il periodo include sempre oggi
+    passo = 12 if per_anno else 1
+    inizio = aggiungi_mesi(min(df["Periodo"].min().date(), oggi), -passo)
+    fine = aggiungi_mesi(max(df["Periodo"].max().date(), oggi), passo)
+    asse_x = alt.Scale(domain=[inizio.isoformat(), fine.isoformat()])
+
+    periodi = ((fine.year - inizio.year) * 12 + fine.month - inizio.month) / passo
+    larghezza = min(max(700 / periodi * 0.7, 4), 40)
+
+    barre = alt.Chart(df).mark_bar(
+        size=larghezza,
+        stroke=sfondo,
+        strokeWidth=1.5 if larghezza >= 8 else 0
+    ).encode(
+        x=alt.X(
+            "Periodo:T",
+            title=None,
+            scale=asse_x,
+            axis=alt.Axis(
+                format="%Y" if per_anno else "%m/%Y",
+                labelAngle=0,
+                grid=False
+            )
+        ),
+        y=alt.Y(
+            "sum(Importo):Q",
+            title="EUR",
+            stack="zero",
+            axis=alt.Axis(format=",.0f")
+        ),
+        # In legenda solo le categorie presenti, ognuna sempre con
+        # il suo colore
+        color=alt.Color(
+            "Categoria:N",
+            scale=alt.Scale(
+                domain=[c for c in categorie if c in set(df["Categoria"])],
+                range=[
+                    colore for c, colore in zip(categorie, colori)
+                    if c in set(df["Categoria"])
+                ]
+            ),
+            legend=alt.Legend(title=None, orient="top")
+        ),
+        opacity=alt.Opacity(
+            "Stato:N",
+            scale=alt.Scale(
+                domain=["Avvenuto", "Previsto"],
+                range=[1.0, 0.65 if tema == "dark" else 0.5]
+            ),
+            legend=alt.Legend(
+                title=None, orient="top", symbolFillColor="#8a8983"
+            )
+        ),
+        order=alt.Order("Ordine:Q"),
+        tooltip=[
+            alt.Tooltip("Etichetta:N", title="Anno" if per_anno else "Mese"),
+            alt.Tooltip("Categoria:N"),
+            alt.Tooltip("Stato:N"),
+            alt.Tooltip("sum(Importo):Q", title="Importo (EUR)", format=formato_importi)
+        ]
+    )
+
+    df_oggi = pd.DataFrame({"Data": [pd.Timestamp(oggi)], "Testo": ["oggi"]})
+
+    linea_oggi = alt.Chart(df_oggi).mark_rule(
+        color="#8a8983", strokeDash=[4, 4]
+    ).encode(x=alt.X("Data:T", scale=asse_x))
+
+    testo_oggi = alt.Chart(df_oggi).mark_text(
+        align="left", baseline="top", dx=4, dy=4, color="#8a8983"
+    ).encode(
+        x=alt.X("Data:T", scale=asse_x),
+        y=alt.value(0),
+        text="Testo:N"
+    )
+
+    return (barre + linea_oggi + testo_oggi).properties(height=360)
+
+
+def entrate_aggregate(df_mov, oggi, al_netto=True):
+    """
+    Entrate in EUR di tutti i titoli, avvenute e previste (vedi
+    flussi_cassa_titolo), con le colonne Data (datetime), Strumento,
+    ISIN, Tipo, Stato, Categoria e Importo (netto o lordo).
+    Restituisce (df, note sui cambi usati, titoli in portafoglio
+    senza flussi previsti).
+    """
+    df_titoli = ottieni_titoli()
+    df_titoli = df_titoli[df_titoli["isin"].isin(df_mov["isin"])]
+
+    movimenti_per_titolo = {
+        isin: gruppo for isin, gruppo in df_mov.groupby("isin", sort=False)
+    }
+
+    flussi = []
+    note = []
+    senza_previsioni = []
+
+    for _, titolo in df_titoli.iterrows():
+
+        movimenti = movimenti_per_titolo[titolo["isin"]]
+        analisi = analizza_titolo(
+            movimenti,
+            titolo["prezzo_percentuale"],
+            titolo["tassazione_pct"],
+            oggi=oggi
+        )
+
+        cambio = None
+
+        if analisi["aperta"] and titolo["prezzo_percentuale"]:
+
+            if (
+                dati_obbligazione_completi(titolo)
+                and titolo["data_scadenza"] > oggi
+            ):
+                cambio, nota_cambio = cambio_flussi_previsti(titolo, movimenti)
+                if nota_cambio:
+                    note.append(f"{titolo['nome_asset']}: {nota_cambio}")
+            else:
+                senza_previsioni.append(titolo["nome_asset"])
+
+        df_titolo = flussi_cassa_titolo(titolo, movimenti, analisi, cambio, oggi)
+        df_titolo["Strumento"] = titolo["nome_asset"]
+        df_titolo["ISIN"] = titolo["isin"]
+        flussi.append(df_titolo)
+
+    colonne = ["Data", "Strumento", "ISIN", "Tipo", "Stato", "Categoria", "Importo"]
+
+    if not flussi:
+        return pd.DataFrame(columns=colonne), note, senza_previsioni
+
+    df = pd.concat(flussi, ignore_index=True)
+    df["Importo"] = df["Netto" if al_netto else "Lordo"]
+
+    # Solo entrate (le ritenute sono già nel netto)
+    df = df[(df["Importo"] > 0) & df["Tipo"].isin(list(CATEGORIE_ENTRATE))].copy()
+    df["Categoria"] = df["Tipo"].map(CATEGORIE_ENTRATE)
+    df["Data"] = pd.to_datetime(df["Data"])
+
+    return df[colonne], note, senza_previsioni
+
+
+def dati_grafico_entrate(df, per_anno):
+    """
+    Entrate sommate per periodo, categoria e stato, per
+    grafico_flussi_aggregati. Ogni flusso va a metà del suo periodo,
+    così quelli dello stesso anno (o mese) finiscono sulla stessa barra.
+    """
+    if per_anno:
+        periodo = pd.to_datetime(df["Data"].dt.year.astype(str) + "-07-01")
+    else:
+        periodo = (
+            df["Data"].dt.to_period("M").dt.to_timestamp()
+            + pd.Timedelta(days=14)
+        )
+
+    return (
+        df.assign(Periodo=periodo)
+        .groupby(["Periodo", "Categoria", "Stato"], as_index=False)["Importo"]
+        .sum()
+    )
+
+
+# Descrizione delle entrate aggregate (pagina Flussi aggregati e Home)
+NOTA_ENTRATE_AGGREGATE = (
+    "Tutte le entrate in EUR di tutti i titoli: avvenute (cedole, "
+    "dividendi, vendite e rimborsi registrati) e previste (cedole "
+    "future e rimborso a 100 delle obbligazioni in portafoglio con "
+    "scadenza e cedola in anagrafica; per i BTP Italia cedole e "
+    "rivalutazione del capitale all'inflazione ipotizzata nella "
+    "pagina Parametri). I dividendi futuri di azioni ed ETF non sono "
+    "stimati. Al netto: ritenute registrate e, per i flussi previsti, "
+    "imposte stimate all'aliquota del titolo."
+)
+
+NOTA_SENZA_PREVISIONI = (
+    "Flussi previsti non calcolati (obbligazione scaduta e non ancora "
+    "rimborsata, oppure scadenza e cedola mancanti in anagrafica): "
+)
+
+
+def grafico_composizione(df, tema="light"):
+    """
+    Per ciascuno strumento due barre orizzontali affiancate: totale
+    investito (con la quota % sul totale) e valore all'ultimo prezzo
+    di mercato (con la variazione % sull'investito), dalla posizione
+    più grande. df ha le colonne Strumento, Investito, Quota, Valore
+    (None se il prezzo non è disponibile), Prezzo, DataPrezzo, Fonte.
+    """
+    misure = ["Investito", "Valore di mercato"]
+    palette = COLORI_CATEGORIE.get(tema, COLORI_CATEGORIE["light"])
+    colori = [palette[0], palette[2]]
+    testo = "#c3c2b7" if tema == "dark" else "#52514e"
+    ordine = df.sort_values("Investito", ascending=False)["Strumento"].tolist()
+
+    righe = []
+
+    for r in df.itertuples():
+
+        righe.append({
+            "Strumento": r.Strumento,
+            "Misura": "Investito",
+            "Importo": r.Investito,
+            "Etichetta": f"{r.Quota:.1%}  ·  {r.Investito:,.0f} €",
+            "Dettaglio": f"Quota sul totale investito: {r.Quota:.2%}"
+        })
+
+        if pd.notna(r.Valore):
+            variazione = r.Valore / r.Investito - 1
+            righe.append({
+                "Strumento": r.Strumento,
+                "Misura": "Valore di mercato",
+                "Importo": r.Valore,
+                "Etichetta": f"{r.Valore:,.0f} €  ({variazione:+.1%})",
+                "Dettaglio": (
+                    f"Prezzo {r.Prezzo:,.3f} del {r.DataPrezzo:%d/%m/%Y} "
+                    f"({r.Fonte})"
+                )
+            })
+        else:
+            righe.append({
+                "Strumento": r.Strumento,
+                "Misura": "Valore di mercato",
+                "Importo": 0.0,
+                "Etichetta": "prezzo non disponibile",
+                "Dettaglio": r.Fonte
+            })
+
+    dati = pd.DataFrame(righe)
+
+    base = alt.Chart(dati).encode(
+        y=alt.Y(
+            "Strumento:N",
+            sort=ordine,
+            title=None,
+            axis=alt.Axis(labelLimit=320, ticks=False, domain=False)
+        ),
+        yOffset=alt.YOffset("Misura:N", sort=misure),
+        x=alt.X(
+            "Importo:Q",
+            title=None,
+            # Spazio a destra per le etichette
+            scale=alt.Scale(domain=[0, max(dati["Importo"].max() * 1.45, 1)]),
+            axis=None
+        )
+    )
+
+    barre = base.mark_bar(cornerRadiusEnd=4, height={"band": 0.85}).encode(
+        color=alt.Color(
+            "Misura:N",
+            scale=alt.Scale(domain=misure, range=colori),
+            legend=alt.Legend(title=None, orient="top")
+        ),
+        tooltip=[
+            alt.Tooltip("Strumento:N"),
+            alt.Tooltip("Misura:N"),
+            alt.Tooltip("Importo:Q", title="Importo (EUR)", format=",.0f"),
+            alt.Tooltip("Dettaglio:N", title="Dettaglio")
+        ]
+    )
+
+    etichette = base.mark_text(
+        align="left", dx=6, color=testo, fontSize=11
+    ).encode(text="Etichetta:N")
+
+    return (barre + etichette).properties(height=max(64 * len(df), 140))
+
+
+def grafico_investimenti_annui(df, tema="light"):
+    """
+    Istogramma dell'investimento netto per anno (acquisti meno
+    rimborsi e vendite): sopra lo zero gli anni di investimento
+    netto, sotto quelli di disinvestimento netto, con il valore su
+    ogni barra. df ha le colonne Anno, Acquisti, Disinvestimenti,
+    Netto.
+    """
+    colori = COLORI_FLUSSI.get(tema, COLORI_FLUSSI["light"])
+    testo = "#c3c2b7" if tema == "dark" else "#52514e"
+    direzioni = {
+        "Investimento netto": colori["Entrata"],
+        "Disinvestimento netto": colori["Uscita"]
+    }
+
+    df = df.assign(
+        Anno=df["Anno"].astype(str),
+        Direzione=[
+            "Investimento netto" if v >= 0 else "Disinvestimento netto"
+            for v in df["Netto"]
+        ],
+        Etichetta=[f"{v:,.0f} €" for v in df["Netto"]],
+        # Etichetta sopra le barre positive, sotto le negative
+        Allineamento=["bottom" if v >= 0 else "top" for v in df["Netto"]]
+    )
+
+    # In legenda solo le direzioni presenti, ognuna col suo colore
+    presenti = [d for d in direzioni if d in set(df["Direzione"])]
+
+    # Barre al massimo di 56 px, anche con pochi anni
+    larghezza = min(56, max(10, 420 / len(df)))
+
+    asse_x = alt.X("Anno:O", title=None, axis=alt.Axis(labelAngle=0))
+
+    barre = alt.Chart(df).mark_bar(
+        cornerRadiusEnd=4, size=larghezza
+    ).encode(
+        x=asse_x,
+        y=alt.Y(
+            "Netto:Q",
+            title="EUR",
+            axis=alt.Axis(format=",.0f"),
+            # Margine per le etichette; sotto lo zero solo se ci
+            # sono anni di disinvestimento
+            scale=alt.Scale(domain=[
+                min(df["Netto"].min() * 1.15, 0),
+                max(df["Netto"].max() * 1.1, 0)
+            ])
+        ),
+        color=alt.Color(
+            "Direzione:N",
+            scale=alt.Scale(
+                domain=presenti,
+                range=[direzioni[d] for d in presenti]
+            ),
+            legend=alt.Legend(title=None, orient="top")
+        ),
+        tooltip=[
+            alt.Tooltip("Anno:O"),
+            alt.Tooltip("Acquisti:Q", title="Acquisti (EUR)", format=",.0f"),
+            alt.Tooltip(
+                "Disinvestimenti:Q",
+                title="Rimborsi e vendite (EUR)",
+                format=",.0f"
+            ),
+            alt.Tooltip("Netto:Q", title="Investimento netto (EUR)", format=",.0f")
+        ]
+    )
+
+    livelli = []
+
+    # Valori sulle barre solo finché restano leggibili
+    if len(df) <= 12:
+        for allineamento, dy in (("bottom", -4), ("top", 4)):
+            parte = df[df["Allineamento"] == allineamento]
+            if not parte.empty:
+                livelli.append(
+                    alt.Chart(parte).mark_text(
+                        baseline=allineamento, dy=dy, color=testo
+                    ).encode(x=asse_x, y="Netto:Q", text="Etichetta:N")
+                )
+
+    zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(
+        color="#8a8983"
+    ).encode(y="y:Q")
+
+    return alt.layer(barre, *livelli, zero).properties(height=320)
 
 
 def grafico_flussi(df, oggi, tema="light"):
@@ -2048,7 +2775,7 @@ def campi_obbligazione(prefisso_key, titolo=None):
     Campi facoltativi per le obbligazioni (scadenza, cedola annua,
     frequenza, cedola variabile), usati per il rendimento a scadenza.
     Restituisce (data_scadenza, cedola_pct, frequenza_cedola,
-    cedole_step).
+    cedole_step, indicizzato).
     """
     st.caption("Solo obbligazioni (per il rendimento a scadenza):")
 
@@ -2096,7 +2823,16 @@ def campi_obbligazione(prefisso_key, titolo=None):
              "primo anno."
     )
 
-    return data_scadenza, cedola_pct, frequenza_cedola, cedole_step
+    indicizzato = st.checkbox(
+        "Indicizzato all'inflazione italiana (BTP Italia)",
+        value=bool(titolo["indicizzato"]) if titolo is not None else False,
+        key=f"{prefisso_key}_indicizzato",
+        help="Cedole e rivalutazione del capitale previste con "
+             "l'ipotesi di inflazione della pagina Parametri; la cedola "
+             "annua è quella reale."
+    )
+
+    return data_scadenza, cedola_pct, frequenza_cedola, cedole_step, indicizzato
 
 
 # ============================================================
@@ -2114,6 +2850,10 @@ def azzera_campi_movimento(prefisso):
     for nome in CAMPI_DA_AZZERARE:
         st.session_state.pop(f"{prefisso}_{nome}", None)
 
+    # Campi del rimborso a scadenza (key con l'ISIN, vedi campi_movimento)
+    for key in [k for k in st.session_state if str(k).startswith(f"{prefisso}_rimb_")]:
+        st.session_state.pop(key, None)
+
 
 def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
     """
@@ -2121,7 +2861,14 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
     l'anteprima del calcolo, e restituisce i valori inseriti
     (con i nomi dei parametri di inserisci_transazione).
     Il prefisso rende univoche le key dei widget.
+
+    Per un nuovo rimborso a scadenza (default None) data, nominale e
+    prezzo partono da scadenza in anagrafica, nominale in portafoglio
+    e 100%: questi campi hanno key proprie (con l'ISIN), così i valori
+    proposti compaiono quando si sceglie il rimborso.
     """
+    nuovo = default is None
+
     d = {
         "data_it": datetime.today().strftime("%d/%m/%Y"),
         "operazione": "Acquisto",
@@ -2142,17 +2889,41 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
 
     # Il tipo operazione si legge dallo stato prima di disegnare i
     # campi, perché da esso dipende quali campi mostrare.
-    solo_cedola = (
-        st.session_state.get(f"{prefisso}_op", d["operazione"])
-        == "Cedola/Dividendo"
-    )
+    # Il rimborso a scadenza è proposto solo per le obbligazioni
+    opzioni = [
+        op for op in OPERAZIONI if percentuale or op != RIMBORSO
+    ]
+    if d["operazione"] not in opzioni:
+        opzioni.append(d["operazione"])
+    if st.session_state.get(f"{prefisso}_op") not in (None, *opzioni):
+        del st.session_state[f"{prefisso}_op"]
+
+    operazione_scelta = st.session_state.get(f"{prefisso}_op", d["operazione"])
+    solo_cedola = operazione_scelta == "Cedola/Dividendo"
+    rimborso = operazione_scelta == RIMBORSO
+
+    # Key e valori proposti dei campi che cambiano con il rimborso
+    key_rimb = f"{prefisso}_rimb_{titolo['isin']}_"
+
+    if rimborso and nuovo:
+        if titolo["data_scadenza"] is not None:
+            d["data_it"] = titolo["data_scadenza"].strftime("%d/%m/%Y")
+        d["quantita"] = quantita_in_portafoglio().get(titolo["isin"], 0.0)
+        d["prezzo"] = 100.0
+
+    def key(nome):
+        return f"{key_rimb}{nome}" if rimborso else f"{prefisso}_{nome}"
 
     # Per cedole/dividendi quantità, prezzo, cambio, commissioni e
     # rateo non sono pertinenti: non vengono mostrati e si salvano
-    # a zero (cambio 1).
+    # a zero (cambio 1). Per il rimborso a scadenza non c'è rateo
+    # (l'ultima cedola si registra a parte, come Cedola/Dividendo).
     campi = (
         ["data", "op"]
-        + ([] if solo_cedola else ["qta", "prezzo", "cambio", "comm", "rateo"])
+        + (
+            [] if solo_cedola
+            else ["qta", "prezzo", "cambio", "comm"] + ([] if rimborso else ["rateo"])
+        )
         + ["cedola", "ritenuta"]
     )
 
@@ -2175,14 +2946,14 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
         v["data_it"] = st.text_input(
             "Data Operazione (gg/mm/aaaa)",
             value=d["data_it"],
-            key=f"{prefisso}_data"
+            key=key("data")
         )
 
     with posto["op"]:
         v["operazione"] = st.selectbox(
             "Tipo Operazione",
-            OPERAZIONI,
-            index=OPERAZIONI.index(d["operazione"]),
+            opzioni,
+            index=opzioni.index(d["operazione"]),
             key=f"{prefisso}_op"
         )
 
@@ -2194,7 +2965,7 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
                 min_value=0.0,
                 step=100.0,
                 value=float(d["quantita"]),
-                key=f"{prefisso}_qta"
+                key=key("qta")
             )
 
         with posto["prezzo"]:
@@ -2205,7 +2976,7 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
                 min_value=0.0,
                 format="%.5f",
                 value=float(d["prezzo"]),
-                key=f"{prefisso}_prezzo"
+                key=key("prezzo")
             )
 
         with posto["cambio"]:
@@ -2233,6 +3004,8 @@ def campi_movimento(prefisso, titolo, default=None, n_colonne=3):
                 value=float(d["commissioni"]),
                 key=f"{prefisso}_comm"
             )
+
+    if not solo_cedola and not rimborso:
 
         with posto["rateo"]:
             v["rateo"] = st.number_input(
@@ -2318,14 +3091,305 @@ if "_notifica" in st.session_state:
     st.toast(st.session_state.pop("_notifica"), icon="✅")
 
 
-tab1, tab_rend, tab_flussi, tab2, tab3, tab4 = st.tabs([
+def salva_inflazione_attesa():
+    salva_impostazione(
+        "inflazione_attesa_pct", st.session_state["inflazione_attesa_pct"]
+    )
+
+
+tab_home, tab1, tab_rend, tab_flussi, tab_aggr, tab2, tab3, tab4, tab_parametri = st.tabs([
+    "🏠 Home",
     "📊 Registro Transazioni",
     "📈 Rendimenti",
     "💶 Flussi di cassa",
+    "📥 Flussi aggregati",
     "➕ Registra Movimento",
     "🎫 Anagrafica Titoli",
-    "🆕 Nuovo Titolo"
+    "🆕 Nuovo Titolo",
+    "⚙️ Parametri"
 ])
+
+
+# ============================================================
+# TAB HOME
+# SINTESI GRAFICA DEL PORTAFOGLIO
+# ============================================================
+
+with tab_home:
+
+    st.subheader("🏠 Sintesi del portafoglio")
+
+    df_mov_home = ottieni_movimenti_rendimenti()
+
+    if df_mov_home.empty:
+
+        st.info(
+            "Nessun movimento presente nel database: censisci un "
+            "titolo e registra i movimenti per vedere la sintesi."
+        )
+
+    else:
+
+        tema_home = getattr(st.context.theme, "type", None) or "light"
+        df_titoli_home = ottieni_titoli().set_index("isin", drop=False)
+
+        # ----------------------------------------------------
+        # COMPOSIZIONE: costo di carico delle posizioni aperte
+        # ----------------------------------------------------
+
+        righe_composizione = []
+
+        with st.spinner("Recupero prezzi di mercato..."):
+            for isin, movimenti in df_mov_home.groupby("isin", sort=False):
+
+                if isin not in df_titoli_home.index:
+                    continue
+
+                titolo = df_titoli_home.loc[isin]
+                analisi = analizza_titolo(
+                    movimenti,
+                    titolo["prezzo_percentuale"],
+                    titolo["tassazione_pct"]
+                )
+
+                if analisi["aperta"] and analisi["carico_residuo"] > 0:
+
+                    # Valore all'ultimo prezzo di mercato (corso secco,
+                    # rateo escluso), in EUR al cambio attuale
+                    online = valutazione_online(titolo)
+                    valore = None
+
+                    if online["prezzo"] and online["cambio"]:
+                        valore = (
+                            analisi["quantita_aperta"] * online["prezzo"]
+                            * (0.01 if titolo["prezzo_percentuale"] else 1.0)
+                            / online["cambio"]
+                        )
+
+                    righe_composizione.append({
+                        # Valuta accanto al nome per i titoli non in euro
+                        "Strumento": titolo["nome_asset"] + (
+                            f" ({titolo['valuta']})"
+                            if titolo["valuta"] != "EUR" else ""
+                        ),
+                        "ISIN": isin,
+                        "Investito": analisi["carico_residuo"],
+                        "Valore": valore,
+                        "Prezzo": online["prezzo"],
+                        "DataPrezzo": online["data_prezzo"],
+                        "Fonte": online["fonte"]
+                    })
+
+        col_comp, col_anni = st.columns(2, gap="large")
+
+        with col_comp:
+
+            st.markdown("#### Composizione del portafoglio")
+
+            if righe_composizione:
+
+                df_comp = pd.DataFrame(righe_composizione)
+                totale_investito = df_comp["Investito"].sum()
+                df_comp["Quota"] = df_comp["Investito"] / totale_investito
+
+                prezzati = df_comp["Valore"].notna()
+                valore_mercato = df_comp.loc[prezzati, "Valore"].sum()
+                latente = valore_mercato - df_comp.loc[prezzati, "Investito"].sum()
+
+                m1, m2, m3 = st.columns(3)
+                m1.metric(
+                    "Totale investito",
+                    f"{totale_investito:,.0f} €",
+                    help="Costo di carico delle posizioni aperte "
+                         "(importo + commissioni, al costo medio "
+                         "ponderato), in EUR ai cambi di acquisto."
+                )
+                m2.metric(
+                    "Valore di mercato",
+                    f"{valore_mercato:,.0f} €" + ("" if prezzati.all() else " *"),
+                    help="Quantità × ultimo prezzo (corso secco, rateo "
+                         "escluso), in EUR al cambio attuale."
+                         + ("" if prezzati.all() else
+                            " * Solo i titoli con prezzo disponibile.")
+                )
+                m3.metric(
+                    "Plus/minus latente",
+                    f"{latente:+,.0f} €",
+                    f"{latente / (valore_mercato - latente):+.1%}"
+                    if valore_mercato - latente else None,
+                    help="Valore di mercato meno investito, sui titoli "
+                         "con prezzo disponibile (prima delle imposte)."
+                )
+
+                st.altair_chart(
+                    grafico_composizione(df_comp, tema_home),
+                    width="stretch"
+                )
+
+                st.caption(
+                    "Per ogni strumento: investito al costo di carico, con "
+                    "la quota % sul totale, e valore all'ultimo prezzo di "
+                    "mercato, con la variazione sull'investito. Prezzi "
+                    "delle obbligazioni dal MOT di Borsa Italiana (prezzo "
+                    "di riferimento), altrimenti da Yahoo Finance; il "
+                    "tooltip indica prezzo, data e fonte."
+                )
+
+                if not prezzati.all():
+                    st.caption(
+                        "Prezzo non disponibile: "
+                        + ", ".join(df_comp.loc[~prezzati, "Strumento"])
+                        + ". Il valore di mercato totale li esclude."
+                    )
+
+            else:
+                st.info("Nessuna posizione aperta.")
+
+        # ----------------------------------------------------
+        # INVESTIMENTI PER ANNO, AL NETTO DEI RIMBORSI
+        # ----------------------------------------------------
+
+        with col_anni:
+
+            st.markdown("#### Investimenti netti per anno")
+
+            # Solo capitale: acquisti a importo + commissioni,
+            # rimborsi e vendite a importo - commissioni (ratei,
+            # cedole e ritenute esclusi)
+            df_capitale = df_mov_home[
+                df_mov_home["operazione"].isin(["Acquisto", *OPERAZIONI_USCITA])
+            ].assign(
+                Anno=lambda d: pd.to_datetime(d["data"]).dt.year,
+                Acquisti=lambda d: (
+                    (d["importo_euro"] + d["commissioni_eur"])
+                    .where(d["operazione"] == "Acquisto", 0.0)
+                ),
+                Disinvestimenti=lambda d: (
+                    (d["importo_euro"] - d["commissioni_eur"])
+                    .where(d["operazione"] != "Acquisto", 0.0)
+                )
+            )
+
+            if df_capitale.empty:
+                st.info("Nessun acquisto, rimborso o vendita registrato.")
+
+            else:
+
+                df_anni = (
+                    df_capitale.groupby("Anno", as_index=False)
+                    [["Acquisti", "Disinvestimenti"]].sum()
+                )
+
+                # Anni senza movimenti a zero, per non comprimere l'asse
+                df_anni = (
+                    df_anni.set_index("Anno")
+                    .reindex(
+                        range(df_anni["Anno"].min(), df_anni["Anno"].max() + 1),
+                        fill_value=0.0
+                    )
+                    .rename_axis("Anno")
+                    .reset_index()
+                )
+                df_anni["Netto"] = df_anni["Acquisti"] - df_anni["Disinvestimenti"]
+
+                st.metric(
+                    "Investimento netto complessivo",
+                    f"{df_anni['Netto'].sum():,.0f} €",
+                    help="Acquisti meno rimborsi e vendite, su tutti "
+                         "gli anni."
+                )
+
+                st.altair_chart(
+                    grafico_investimenti_annui(df_anni, tema_home),
+                    width="stretch"
+                )
+
+                st.caption(
+                    "Investimento netto = acquisti (importo + "
+                    "commissioni) − rimborsi e vendite (importo − "
+                    "commissioni), in EUR ai cambi delle operazioni. "
+                    "Ratei, cedole e ritenute esclusi."
+                )
+
+                with st.expander("Dettaglio per anno", expanded=False):
+                    st.dataframe(
+                        df_anni.rename(columns={
+                            "Acquisti": "Acquisti (EUR)",
+                            "Disinvestimenti": "Rimborsi e vendite (EUR)",
+                            "Netto": "Investimento netto (EUR)"
+                        }),
+                        hide_index=True,
+                        width="stretch",
+                        column_config={
+                            "Anno": st.column_config.NumberColumn(format="%d"),
+                            "Acquisti (EUR)": COLONNA_EURO_INTERI,
+                            "Rimborsi e vendite (EUR)": COLONNA_EURO_INTERI,
+                            "Investimento netto (EUR)": COLONNA_EURO_INTERI
+                        }
+                    )
+
+        # ----------------------------------------------------
+        # FLUSSI AGGREGATI IN ENTRATA (netti, per anno)
+        # ----------------------------------------------------
+
+        st.divider()
+        st.markdown("#### Flussi aggregati in entrata")
+
+        oggi_home = date.today()
+        df_entrate_home, note_home, senza_previsioni_home = entrate_aggregate(
+            df_mov_home, oggi_home
+        )
+
+        if df_entrate_home.empty:
+            st.info("Nessuna entrata, avvenuta o prevista.")
+
+        else:
+            avvenute_home = df_entrate_home["Stato"] == "Avvenuto"
+            entro_12_mesi_home = (~avvenute_home) & (
+                df_entrate_home["Data"]
+                <= pd.Timestamp(aggiungi_mesi(oggi_home, 12))
+            )
+
+            c = st.columns(4)
+            c[0].metric(
+                "Entrate avvenute",
+                f"{df_entrate_home.loc[avvenute_home, 'Importo'].sum():,.0f} €"
+            )
+            c[1].metric(
+                "Entrate previste",
+                f"{df_entrate_home.loc[~avvenute_home, 'Importo'].sum():,.0f} €"
+            )
+            c[2].metric(
+                "Previste nei prossimi 12 mesi",
+                f"{df_entrate_home.loc[entro_12_mesi_home, 'Importo'].sum():,.0f} €"
+            )
+            c[3].metric(
+                "Totale",
+                f"{df_entrate_home['Importo'].sum():,.0f} €"
+            )
+
+            st.altair_chart(
+                grafico_flussi_aggregati(
+                    dati_grafico_entrate(df_entrate_home, per_anno=True),
+                    oggi_home,
+                    per_anno=True,
+                    tema=tema_home,
+                    formato_importi=",.0f"
+                ),
+                width="stretch"
+            )
+
+            st.caption(
+                "Importi netti, per anno. " + NOTA_ENTRATE_AGGREGATE
+                + " Per importi lordi, dettaglio mensile o filtro per "
+                "tipo di entrata vedi la pagina 📥 Flussi aggregati."
+            )
+
+            if senza_previsioni_home:
+                st.caption(
+                    NOTA_SENZA_PREVISIONI
+                    + ", ".join(senza_previsioni_home) + "."
+                )
 
 
 # ============================================================
@@ -2539,9 +3603,6 @@ def percentuale(valore):
     return None if valore is None else valore * 100
 
 
-COLONNA_EURO = st.column_config.NumberColumn(format="%.2f €")
-COLONNA_PCT = st.column_config.NumberColumn(format="%.2f %%")
-
 with tab_rend:
 
     st.subheader("📈 Rendimento degli investimenti")
@@ -2602,6 +3663,7 @@ with tab_rend:
                 if st.button("🔄 Aggiorna prezzi", key="rend_aggiorna"):
                     ticker_da_isin.clear()
                     quotazione_online.clear()
+                    quotazione_borsa_italiana.clear()
                     st.session_state.pop("rend_editor", None)
 
             righe_valutazione = []
@@ -2628,7 +3690,9 @@ with tab_rend:
                 "chiusura della pagina). Per le obbligazioni il prezzo "
                 "è in % del nominale; il cambio è in unità di valuta "
                 "per 1 EUR. Le date indicano l'ultima rilevazione "
-                "disponibile su Yahoo Finance."
+                "disponibile: per le obbligazioni quotate sul MOT il "
+                "prezzo di riferimento di Borsa Italiana, altrimenti "
+                "Yahoo Finance (anche per i cambi)."
             )
 
             df_valutazione = st.data_editor(
@@ -2814,7 +3878,7 @@ with tab_rend:
                 continue
 
             righe_obbligazioni.append({
-                "Strumento": titolo["nome_asset"],
+                "Strumento": titolo["nome_asset"] + (" ⓘ" if o["indicizzato"] else ""),
                 "Scadenza": o["scadenza"],
                 "Vita residua (anni)": o["anni_residui"],
                 "Cedola annua %": o["cedola_corrente"],
@@ -2864,6 +3928,14 @@ with tab_rend:
                 "fino a scadenza). Netto: cedole all'aliquota del titolo "
                 "e imposta stimata sulla plusvalenza al rimborso."
             )
+
+            if any(r["Strumento"].endswith(" ⓘ") for r in righe_obbligazioni):
+                st.caption(
+                    "ⓘ BTP Italia: YTM e rendimento a scadenza sono "
+                    "nominali, con cedole e rivalutazione del capitale "
+                    "stimate all'inflazione annua del "
+                    f"{inflazione_attesa_pct():.2f}% (pagina Parametri)."
+                )
 
         if dati_mancanti:
 
@@ -2942,7 +4014,7 @@ with tab_flussi:
             kind="stable"
         )
 
-        col_netto, col_aperti = st.columns(2)
+        col_netto, col_aperti, col_rimborsate = st.columns(3)
 
         with col_netto:
             al_netto = st.toggle(
@@ -2957,6 +4029,18 @@ with tab_flussi:
                 value=False,
                 key="flussi_aperti"
             )
+
+        with col_rimborsate:
+            n_rimborsate = int(df_titoli_flussi["rimborsata"].sum())
+            mostra_rimborsate = st.toggle(
+                f"Mostra obbligazioni rimborsate ({n_rimborsate})",
+                value=False,
+                key="flussi_rimborsate",
+                disabled=n_rimborsate == 0
+            )
+
+        if not mostra_rimborsate:
+            df_titoli_flussi = df_titoli_flussi[~df_titoli_flussi["rimborsata"]]
 
         colonna_importo = "Netto" if al_netto else "Lordo"
 
@@ -3019,29 +4103,9 @@ with tab_flussi:
 
             if analisi["aperta"] and obbligazione_in_corso:
 
-                if titolo["valuta"] == "EUR":
-                    cambio = 1.0
-                else:
-                    cambio, data_cambio = cambio_online(titolo["valuta"])
-
-                    if cambio:
-                        note.append(
-                            "Flussi previsti convertiti al cambio "
-                            f"{cambio:,.4f} {titolo['valuta']}/EUR"
-                            + (
-                                f" del {data_cambio:%d/%m/%Y}"
-                                if data_cambio else ""
-                            )
-                            + ", ipotizzato invariato fino a scadenza."
-                        )
-                    else:
-                        cambio = float(movimenti["cambio"].iloc[-1])
-                        note.append(
-                            "Cambio online non disponibile: flussi "
-                            "previsti convertiti all'ultimo cambio "
-                            f"registrato ({cambio:,.4f} "
-                            f"{titolo['valuta']}/EUR)."
-                        )
+                cambio, nota_cambio = cambio_flussi_previsti(titolo, movimenti)
+                if nota_cambio:
+                    note.append(nota_cambio)
 
             elif analisi["aperta"]:
                 note.append(
@@ -3161,6 +4225,153 @@ with tab_flussi:
 
 
 # ============================================================
+# TAB FLUSSI AGGREGATI
+# ============================================================
+
+with tab_aggr:
+
+    st.subheader("📥 Flussi aggregati in entrata")
+
+    df_mov_aggr = ottieni_movimenti_rendimenti()
+
+    if df_mov_aggr.empty:
+
+        st.info("Nessun movimento presente nel database.")
+
+    else:
+
+        oggi_aggr = date.today()
+        categorie_entrate = list(dict.fromkeys(CATEGORIE_ENTRATE.values()))
+
+        col_netto, col_periodo, col_categorie = st.columns([1, 1, 2])
+
+        with col_netto:
+            al_netto_aggr = st.toggle(
+                "Importi al netto delle imposte",
+                value=True,
+                key="aggr_netto"
+            )
+
+        with col_periodo:
+            per_anno = st.radio(
+                "Raggruppa per",
+                ["Anno", "Mese"],
+                horizontal=True,
+                key="aggr_periodo"
+            ) == "Anno"
+
+        with col_categorie:
+            categorie_scelte = st.multiselect(
+                "Tipi di entrata",
+                categorie_entrate,
+                default=categorie_entrate,
+                key="aggr_categorie"
+            )
+
+        df_aggr, note_aggr, senza_previsioni = entrate_aggregate(
+            df_mov_aggr, oggi_aggr, al_netto_aggr
+        )
+        df_aggr = df_aggr[df_aggr["Categoria"].isin(categorie_scelte)]
+
+        st.caption(NOTA_ENTRATE_AGGREGATE)
+
+        if df_aggr.empty:
+
+            st.info("Nessuna entrata per i tipi selezionati.")
+
+        else:
+
+            avvenuti = df_aggr["Stato"] == "Avvenuto"
+            entro_12_mesi = (~avvenuti) & (
+                df_aggr["Data"] <= pd.Timestamp(aggiungi_mesi(oggi_aggr, 12))
+            )
+
+            c = st.columns(4)
+            c[0].metric(
+                "Entrate avvenute",
+                f"{df_aggr.loc[avvenuti, 'Importo'].sum():,.2f} €"
+            )
+            c[1].metric(
+                "Entrate previste",
+                f"{df_aggr.loc[~avvenuti, 'Importo'].sum():,.2f} €"
+            )
+            c[2].metric(
+                "Previste nei prossimi 12 mesi",
+                f"{df_aggr.loc[entro_12_mesi, 'Importo'].sum():,.2f} €"
+            )
+            c[3].metric(
+                "Totale",
+                f"{df_aggr['Importo'].sum():,.2f} €"
+            )
+
+            df_grafico = dati_grafico_entrate(df_aggr, per_anno)
+
+            st.altair_chart(
+                grafico_flussi_aggregati(
+                    df_grafico,
+                    oggi_aggr,
+                    per_anno,
+                    getattr(st.context.theme, "type", None) or "light"
+                ),
+                width="stretch"
+            )
+
+            if senza_previsioni:
+                st.caption(
+                    NOTA_SENZA_PREVISIONI + ", ".join(senza_previsioni) + "."
+                )
+
+            for nota in note_aggr:
+                st.caption(nota)
+
+            with st.expander("Riepilogo per periodo"):
+                df_aggr["Periodo "] = (
+                    df_aggr["Data"].dt.strftime("%Y")
+                    if per_anno
+                    else df_aggr["Data"].dt.strftime("%Y-%m")
+                )
+                riepilogo = df_aggr.pivot_table(
+                    index="Periodo ",
+                    columns="Categoria",
+                    values="Importo",
+                    aggfunc="sum",
+                    fill_value=0.0
+                )
+                riepilogo = riepilogo[
+                    [k for k in categorie_entrate if k in riepilogo.columns]
+                ]
+                riepilogo["Totale"] = riepilogo.sum(axis=1)
+                riepilogo["di cui previsto"] = (
+                    df_aggr[~avvenuti].groupby("Periodo ")["Importo"].sum()
+                    .reindex(riepilogo.index, fill_value=0.0)
+                )
+                st.dataframe(
+                    riepilogo.reset_index().rename(
+                        columns={"Periodo ": "Anno" if per_anno else "Mese"}
+                    ),
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        col: COLONNA_EURO
+                        for col in [*categorie_entrate, "Totale", "di cui previsto"]
+                    }
+                )
+
+            with st.expander("Dettaglio flussi"):
+                st.dataframe(
+                    df_aggr[["Data", "Strumento", "ISIN", "Tipo", "Stato", "Importo"]]
+                    .sort_values("Data")
+                    .rename(columns={"Importo": "Importo (EUR)"}),
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        "Data": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                        "Importo (EUR)": COLONNA_EURO
+                    }
+                )
+
+
+# ============================================================
 # TAB 2
 # REGISTRA MOVIMENTO
 # ============================================================
@@ -3182,6 +4393,32 @@ with tab2:
         )
 
     else:
+
+        # Obbligazioni scadute con nominale ancora in portafoglio:
+        # manca la registrazione del rimborso.
+        in_portafoglio = quantita_in_portafoglio()
+        oggi_tx = date.today()
+        scadute = [
+            titolo
+            for _, titolo in df_titoli.iterrows()
+            if titolo["prezzo_percentuale"]
+            and titolo["data_scadenza"] is not None
+            and titolo["data_scadenza"] <= oggi_tx
+            and in_portafoglio.get(titolo["isin"], 0.0) > 1e-9
+        ]
+
+        if scadute:
+            st.warning(
+                "Obbligazioni scadute ancora in portafoglio: registra "
+                f"il movimento \"{RIMBORSO}\" (e l'ultima cedola come "
+                "Cedola/Dividendo).\n\n"
+                + "\n".join(
+                    f"- {etichetta_titolo(t)}: scaduta il "
+                    f"{t['data_scadenza']:%d/%m/%Y}, nominale "
+                    f"{in_portafoglio[t['isin']]:,.2f}"
+                    for t in scadute
+                )
+            )
 
         mappa_titoli = {
             etichetta_titolo(row): row
@@ -3286,12 +4523,34 @@ with tab3:
         with col_count:
             st.metric("Titoli", len(df_elenco))
 
-        st.dataframe(
+        # Cliccando una cella (o il selettore di riga) il titolo di
+        # quella riga diventa il titolo da gestire. La key dipende
+        # dalla ricerca e da un contatore incrementato dopo ogni
+        # modifica del titolo: in entrambi i casi la selezione riparte
+        # vuota, perché le posizioni delle righe possono cambiare.
+        versione_griglia = st.session_state.get("_anagrafica_versione_griglia", 0)
+        evento_griglia = st.dataframe(
             df_elenco,
             width="stretch",
             hide_index=True,
-            column_config=COLONNE_TITOLI
+            column_config=COLONNE_TITOLI,
+            on_select="rerun",
+            selection_mode=["single-cell", "single-row"],
+            key=f"anagrafica_griglia_{ricerca}_{versione_griglia}"
         )
+
+        selezione = evento_griglia.selection
+        righe_selezionate = list(selezione.rows) or [
+            riga for riga, _ in selezione.cells
+        ]
+
+        # Titolo attivo: quello della riga selezionata; senza
+        # selezione l'ultimo scelto (se ancora nell'elenco), altrimenti
+        # il primo della griglia.
+        if righe_selezionate and righe_selezionate[0] < len(df_elenco):
+            st.session_state["_anagrafica_isin_attivo"] = (
+                df_elenco.iloc[righe_selezionate[0]]["isin"]
+            )
 
         if df_elenco.empty:
             st.warning("Nessun titolo corrisponde alla ricerca.")
@@ -3300,21 +4559,19 @@ with tab3:
             st.divider()
 
             # ------------------------------------------------
-            # SELEZIONE TITOLO
+            # TITOLO ATTIVO (dalla griglia)
             # ------------------------------------------------
 
-            mappa_titoli_anagrafica = {
-                etichetta_titolo(row): row
-                for _, row in df_elenco.iterrows()
-            }
+            isin_attivo = st.session_state.get("_anagrafica_isin_attivo")
+            righe_attive = df_elenco[df_elenco["isin"] == isin_attivo]
 
-            titolo_selezionato = st.selectbox(
-                "Titolo da gestire",
-                list(mappa_titoli_anagrafica.keys()),
-                key="anagrafica_titolo_selezionato"
-            )
+            if righe_attive.empty:
+                st.caption(
+                    "Clicca un titolo nella griglia per vederne il dettaglio."
+                )
+                righe_attive = df_elenco.iloc[:1]
 
-            titolo = mappa_titoli_anagrafica[titolo_selezionato]
+            titolo = righe_attive.iloc[0]
             isin_selezionato = titolo["isin"]
 
             # Suffisso comune per tutte le key, così i campi si
@@ -3334,10 +4591,15 @@ with tab3:
                 st.write(f"**Valuta:** {titolo['valuta']}")
                 st.write(f"**Prezzo:** {TIPI_PREZZO[bool(titolo['prezzo_percentuale'])]}")
                 st.write(f"**Tassazione:** {titolo['tassazione_pct']:.2f} %")
-                st.write(f"**Ticker:** {titolo['ticker'] or '— (ricerca da ISIN)'}")
 
                 if titolo["data_scadenza"]:
                     st.write(f"**Scadenza:** {titolo['data_scadenza']:%d/%m/%Y}")
+
+                if titolo["indicizzato"]:
+                    st.write("**Indicizzazione:** inflazione italiana (BTP Italia)")
+
+                if titolo["rimborsata"]:
+                    st.write("**Stato:** :green-badge[Rimborsata]")
 
                 if titolo["frequenza_cedola"] == 0:
                     st.write("**Cedola:** zero coupon")
@@ -3422,19 +4684,12 @@ with tab3:
                              "(es. 26 ordinaria, 12,5 titoli di Stato)."
                     )
 
-                    modifica_ticker = st.text_input(
-                        "Ticker (facoltativo)",
-                        value=titolo["ticker"] or "",
-                        key=f"modifica_ticker{suf_titolo}",
-                        help="Simbolo Yahoo Finance per il prezzo online, es. ENI.MI. "
-                             "Se vuoto viene cercato dall'ISIN."
-                    )
-
                     (
                         modifica_scadenza,
                         modifica_cedola_pct,
                         modifica_frequenza,
-                        modifica_cedole_step
+                        modifica_cedole_step,
+                        modifica_indicizzato
                     ) = campi_obbligazione(f"modifica{suf_titolo}", titolo)
 
                     if len(df_movimenti_titolo) > 0:
@@ -3459,15 +4714,23 @@ with tab3:
                         modifica_valuta,
                         modifica_percentuale,
                         modifica_tassazione,
-                        modifica_ticker,
                         modifica_scadenza,
                         modifica_cedola_pct,
                         modifica_frequenza,
-                        modifica_cedole_step
+                        modifica_cedole_step,
+                        modifica_indicizzato
                     )
 
                     if successo:
                         notifica(messaggio)
+                        # Resta sul titolo modificato (anche con ISIN
+                        # o nome cambiati, che spostano le righe)
+                        st.session_state["_anagrafica_isin_attivo"] = (
+                            modifica_isin.strip().upper()
+                        )
+                        st.session_state["_anagrafica_versione_griglia"] = (
+                            versione_griglia + 1
+                        )
                         st.rerun()
                     else:
                         st.error(messaggio)
@@ -3602,8 +4865,8 @@ with tab4:
         max_chars=12,
         key="nuovo_titolo_isin",
         on_change=compila_anagrafica_da_isin,
-        help="Premi Invio: nome, valuta, tipo di prezzo, tassazione, "
-             "ticker e dati della cedola vengono cercati sul web "
+        help="Premi Invio: nome, valuta, tipo di prezzo, tassazione "
+             "e dati della cedola vengono cercati sul web "
              "(OpenFIGI, Yahoo Finance) e restano modificabili."
     )
 
@@ -3662,20 +4925,13 @@ with tab4:
                      "(es. 26 ordinaria, 12,5 titoli di Stato)."
             )
 
-            nuovo_ticker_input = st.text_input(
-                "Ticker (facoltativo)",
-                placeholder="Es. ENI.MI",
-                key="nuovo_titolo_ticker",
-                help="Simbolo Yahoo Finance per il prezzo online, es. ENI.MI. "
-                     "Se vuoto viene cercato dall'ISIN."
-            )
-
         with col1:
             (
                 nuova_scadenza_input,
                 nuova_cedola_pct_input,
                 nuova_frequenza_input,
-                nuove_cedole_step_input
+                nuove_cedole_step_input,
+                nuovo_indicizzato_input
             ) = campi_obbligazione("nuovo_titolo")
 
         submit_nuovo_titolo = st.form_submit_button(
@@ -3691,11 +4947,11 @@ with tab4:
             nuova_valuta_input,
             nuovo_percentuale_input,
             nuova_tassazione_input,
-            nuovo_ticker_input,
             nuova_scadenza_input,
             nuova_cedola_pct_input,
             nuova_frequenza_input,
-            nuove_cedole_step_input
+            nuove_cedole_step_input,
+            nuovo_indicizzato_input
         )
 
         if successo:
@@ -3719,4 +4975,34 @@ with tab4:
             width="stretch",
             hide_index=True,
             column_config=COLONNE_TITOLI
+        )
+
+
+# ============================================================
+# TAB PARAMETRI
+# ============================================================
+
+with tab_parametri:
+
+    st.subheader("⚙️ Parametri")
+    st.caption(
+        "Ipotesi usate nei calcoli dell'applicazione. I valori sono "
+        "salvati nel database e valgono per tutte le pagine."
+    )
+
+    col_parametro, _ = st.columns([1, 2])
+
+    with col_parametro:
+        st.number_input(
+            "Inflazione annua attesa % (BTP Italia)",
+            min_value=-5.0,
+            max_value=20.0,
+            step=0.1,
+            format="%.2f",
+            value=inflazione_attesa_pct(),
+            key="inflazione_attesa_pct",
+            on_change=salva_inflazione_attesa,
+            help="Usata per stimare cedole e rivalutazione del capitale "
+                 "future dei titoli indicizzati all'inflazione italiana, "
+                 "nei flussi previsti e nel rendimento a scadenza."
         )
